@@ -11,7 +11,6 @@ from cryodrgn import starfile
 from cryodrgn import dataset
 from cryodrgn import mrc
 from cryodrgn import dynamics
-from cryodrgn.utils import ALIGN_CORNERS
 import torch.nn.functional as F
 import torch
 
@@ -143,7 +142,7 @@ def main(args):
     axes = []
     mask_apixs = []
     for b_i in range(len(s_mask.df)):
-        mask_name = prefix + "/" + s_mask.df['_rlnBodyMaskName'][b_i]
+        mask_name = os.path.join(prefix, s_mask.df['_rlnBodyMaskName'][b_i])
         in_relatives.append(int(s_mask.df['_rlnBodyRotateRelativeTo'][b_i]) - 1)
         print(mask_name)
         ref_vol = dataset.VolData(mask_name)
@@ -195,43 +194,10 @@ def main(args):
     vol_coms = None
     rot_radii = None
     if args.volumes:
-        #read in dynamics volumes
-        assert args.num_volumes >= 2, \
-            f"--num-volumes must be at least 2 (the first and last volume define the motion), got {args.num_volumes}"
-        vols = []
-        for b_i in range(args.num_volumes):
-            mask_name = args.volumes + "/reference" + str(b_i) + ".mrc"
-            assert os.path.isfile(mask_name), \
-                f"missing volume {mask_name} (expected {args.num_volumes} referenceN.mrc files; set --num-volumes)"
-            print(mask_name)
-            ref_vol = dataset.VolData(mask_name)
-            vols.append(ref_vol.get())
-            if b_i == 0:
-                # Register the masks to the rendered volume. The rendered box is NOT a rescaled
-                # reconstruction box: models.py samples it on grid_coarse spanning [-1,1] with
-                # scale = render_size/(crop_vol_size-1)*2, so one rendered voxel equals one
-                # reconstruction voxel and the box is the CENTRE CROP of the render box (the
-                # training log confirms crop fraction (160-1)/(180-1) = 0.888268). Interpolating
-                # the mask straight onto the rendered box, as this used to do, ignores that crop
-                # and shrinks the mask by 1/window_r -- about 12.5% here, i.e. 7-8 voxels of
-                # misregistration at the molecule's edge.
-                vol_box = vols[0].shape[-1]
-                # resample so a mask voxel matches a reconstruction voxel (to_vol is the pixel
-                # size ratio), then centre crop or pad onto the rendered box
-                resampled = max(2, int(round(mask_box*to_vol))//2*2)
-                m = F.interpolate(masks.unsqueeze(0), size=(resampled,)*3, mode='trilinear',
-                                  align_corners=ALIGN_CORNERS)
-                if resampled >= vol_box:
-                    off = (resampled - vol_box)//2
-                    masks = m[..., off:off+vol_box, off:off+vol_box, off:off+vol_box].squeeze(0)
-                    how = "centre crop"
-                else:
-                    pad = (vol_box - resampled)//2
-                    masks = F.pad(m, (pad,)*6).squeeze(0)
-                    how = "zero pad"
-                log("registered masks {}^3 -> {}^3 (match pixel size, x{:.4f}) -> {}^3 ({}, "
-                    "matching the rendered box)".format(mask_box, resampled, to_vol, vol_box, how))
-                print(masks.sum(dim=(1,2,3)))
+        vols, render_apix = dynamics.load_volume_series(args.volumes, args.num_volumes)
+        mask_to_render = mask_apix / render_apix
+        masks = dynamics.register_masks(masks, vols[0].shape[-1], mask_to_render)
+        render_to_rec = to_vol / mask_to_render
         # the "consensus" frame used for coms/principal axes: middle of the series.
         # (len-1)//2 reproduces the previously hardcoded index 4 for the default 10 volumes.
         mid_vol = (len(vols) - 1)//2
@@ -242,7 +208,7 @@ def main(args):
         principal_axes = []
         for m_i in range(masks.shape[0]):
             # the whole trajectory, not just the endpoints: the axis is fitted from every frame
-            traj = dynamics.com_trajectory(vols, masks[m_i])   # 渲染体素 == 重构体素
+            traj = dynamics.com_trajectory(vols, masks[m_i])
             trajs.append(traj)
             st = dynamics.trajectory_stats(traj)
             log("body {}: com moves {:.2f} px net over a {:.2f} px path (coherence {:.2f})".format(
@@ -252,8 +218,8 @@ def main(args):
             # each call sorts its own eigenvalues. Taking radii from the mask loop (as before)
             # while taking axes from the volume mismatched that pairing.
             vol_com, vol_r, p_axes = center_of_mass(vols[mid_vol]*masks[m_i])
-            vol_coms.append(vol_com)
-            vol_radii.append(vol_r)
+            vol_coms.append(vol_com * render_to_rec)
+            vol_radii.append(vol_r * render_to_rec)
             principal_axes.append(p_axes)
 
         rot_axes = []
@@ -265,9 +231,8 @@ def main(args):
         origin_rel = args.origin_rel
         print(f"origin_rel: {origin_rel} (--origin-rel; most common parent body would be {auto_origin_rel})")
         for m_i in range(masks.shape[0]):
-            pivot = com_bodies[in_relatives[m_i]]
-            # Fit the axis to the whole trajectory (plane fit) rather than crossing the first and
-            # last lever arms, which uses two frames and is noise-dominated for small motions.
+            # Fit in rendered voxels, matching analyze_dynamics.
+            pivot = com_bodies[in_relatives[m_i]] / render_to_rec
             fit = dynamics.fit_rotation_axis(trajs[m_i], pivot=pivot)
             rot_axis = fit["axis"]
             log("body {}: axis {} | swept {:+.2f} deg | dispersion {:.1f} deg | "
@@ -275,12 +240,9 @@ def main(args):
                     m_i, [round(float(x), 3) for x in rot_axis], fit["swept_angle"],
                     fit["dispersion"], fit["out_of_plane"], fit["lever"]))
             if not fit["well_defined"]:
-                log("WARNING: body {} has no reliable rotation axis about body {} "
-                    "(swept {:.2f} deg, dispersion {:.1f} deg across frame pairs). The motion is "
-                    "too small or too incoherent to define an axis; note a body spinning about "
-                    "its own centre of mass is invisible to this method entirely. Check the "
-                    "volume series -- `dsd analyze_dynamics` ranks them.".format(
-                        m_i, in_relatives[m_i], fit["swept_angle"], fit["dispersion"]))
+                log(f"WARNING: body {m_i}: weak axis evidence "
+                    f"(trajectory plane resolved: {fit['plane_resolved']}, "
+                    f"pair dispersion: {fit['dispersion']:.1f} deg).")
             lever = F.normalize(pivot - trajs[m_i][0], dim=0)
             rot_axes.append(rot_axis)
             # right-handed frame (det=+1) mapping the lever arm to x and the axis to z; a
@@ -295,7 +257,9 @@ def main(args):
             #print(mat@rot_axis)
             #print(mat@mat.T)
 
-        if len(rot_axes) == 2:
+        if len(trajs) == 2 and dynamics.common_translation(*trajs):
+            log("WARNING: the series translates both bodies together; internal motion is unresolved.")
+        elif len(rot_axes) == 2:
             ang, kind = dynamics.interpret_pair(rot_axes[0], rot_axes[1])
             log("the two bodies' axes are {:.1f} deg apart: {}".format(ang, kind))
             if kind != 'hinge (antiparallel)':
@@ -363,19 +327,24 @@ def main(args):
     out_prefix = args.outdir if args.outdir else prefix
     if args.outdir and not os.path.exists(args.outdir):
         os.makedirs(args.outdir)
-    output_name = out_prefix + f"/{args.outmasks}.pkl"
+    output_name = os.path.join(out_prefix, f"{args.outmasks}.pkl")
+    frames = orient_bodies if not args.volumes else orientations
+    identity = torch.eye(3).expand_as(frames)
+    if (not torch.allclose(frames @ frames.transpose(-1, -2), identity, atol=1e-5)
+            or not torch.allclose(torch.det(frames), torch.ones(len(frames)), atol=1e-5)):
+        raise ValueError("Body orientation frames must be orthonormal with determinant +1")
     log(f'Writing {output_name}')
     if not args.volumes:
         print("principal_axes: ", axes)
         print("com_bodies: ", com_bodies)
-        torch.save({"in_relatives": relats, "com_bodies": com_bodies,
+        torch.save({"geometry_version": 2, "in_relatives": relats, "com_bodies": com_bodies,
                 "orient_bodies": orient_bodies, "rotate_directions": rotate_directions_ori, "radii_bodies": radii_bodies, "principal_axes": axes}, \
     #            #"weights": weights, "consensus_mask": consensus_mask},
                output_name)
     else:
         # radii and principal_axes both volume-derived so they stay index-paired (see models.py's
         # exp(-0.2*sum(x_k^2/radius_k^2)) body mask); previously radii came from the mask instead.
-        torch.save({"in_relatives": relats, "com_bodies": vol_coms, "radii_bodies": vol_radii,
+        torch.save({"geometry_version": 2, "in_relatives": relats, "com_bodies": vol_coms, "radii_bodies": vol_radii,
                 "orient_bodies": orientations, "rotate_directions": rot_radii, "principal_axes": principal_axes},  \
                 #"weights": weights, "consensus_mask": consensus_mask},
                output_name)

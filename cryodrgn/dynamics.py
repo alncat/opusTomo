@@ -7,19 +7,15 @@ Shared by two callers so that the geometry is defined in exactly one place:
   * the analyze_dynamics command, which reports whether a series contains
     motion that defines an axis at all
 
-The central routine is fit_rotation_axis. For a rigid rotation about an axis n
-through any pivot on that axis, every centre of mass of the moving body lies in
-a plane whose normal is n -- the pivot only sets the offset along n, not the
-plane's orientation. So the axis can be recovered by fitting a plane through the
-whole trajectory (SVD) rather than by crossing the first and last lever arms,
-which throws away every intermediate frame and is dominated by noise whenever
-the motion is small. The singular values additionally say *whether* the fit
-means anything: a straight-line trajectory (pure translation) leaves the plane
-undetermined, and a non-planar trajectory is not a single-axis rotation.
+Frame-pair lever crosses give a pivot-dependent axis. When the trajectory
+resolves a plane independently, its normal removes bias from an axially
+offset pivot. A nearly straight or noisy trajectory only supports a
+conditional estimate.
 '''
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from cryodrgn import utils
 
@@ -34,7 +30,7 @@ def center_of_mass(volume):
     they must come from the same call.
     '''
     N = volume.shape[-1]
-    x_idx = torch.linspace(0, N-1, N) - N/2 #[-s, s)
+    x_idx = torch.linspace(0, N-1, N) - (N-1)/2  # geometric centre of the sampling grid
     grid = torch.meshgrid(x_idx, x_idx, x_idx, indexing='ij')
     grid = torch.stack([grid[2], grid[1], grid[0]], dim=-1)  # (x, y, z)
     vol = ((volume > 0).float()*volume).unsqueeze(-1)
@@ -42,13 +38,48 @@ def center_of_mass(volume):
     assert mass.item() > 0, "volume has no positive density"
     center = (vol*grid).sum(dim=(0, 1, 2))/mass
     centered = grid - center
-    # second-moment (inertia) tensor, density-weighted; symmetric by construction
+    # Density-weighted spatial second moments about the centre.
     matrix = (centered.unsqueeze(-1)*centered.unsqueeze(-2)*vol.unsqueeze(-1)).sum(dim=(0, 1, 2))
     eigvals, eigvecs = np.linalg.eigh(matrix.numpy())
     order = np.argsort(eigvals)  # ascending; eigh already sorts, kept for safety
     radii = torch.as_tensor(np.sqrt(np.clip(eigvals[order], 0, None)/float(mass))).float()
     axes = torch.from_numpy(eigvecs[:, order].T).float()  # axes[k] <-> radii[k]
     return center, radii, axes
+
+
+def load_volume_series(directory, count):
+    """Read reference maps on a common cubic voxel grid."""
+    from pathlib import Path
+    from cryodrgn import dataset, mrc
+
+    if count < 2:
+        raise ValueError("motion analysis requires at least two reference maps")
+    vols = []
+    for i in range(count):
+        path = str(Path(directory) / f'reference{i}.mrc')
+        apix = float(mrc.MRCHeader.parse(path).get_apix())
+        volume = dataset.VolData(path).get()
+        if not np.isfinite(apix) or apix <= 0:
+            raise ValueError(f"{path}: invalid map pixel size {apix}")
+        if i == 0:
+            first_apix = apix
+        elif volume.shape != vols[0].shape or not np.isclose(apix, first_apix):
+            raise ValueError(f"{path}: inconsistent volume grid in series")
+        vols.append(volume)
+    return vols, first_apix
+
+
+def register_masks(masks, volume_box, mask_to_volume):
+    """Sample co-centred masks at volume voxel centres, with zero outside the mask box."""
+    if not np.isfinite(mask_to_volume) or mask_to_volume <= 0:
+        raise ValueError("mask and volume pixel sizes must be positive")
+    masks = masks.float()
+    n = masks.shape[-1]
+    coord = torch.arange(volume_box, device=masks.device, dtype=masks.dtype) - (volume_box-1)/2
+    coord = coord * (2 / ((n-1) * mask_to_volume))
+    z, y, x = torch.meshgrid(coord, coord, coord, indexing='ij')
+    grid = torch.stack((x, y, z), dim=-1)[None]
+    return F.grid_sample(masks.clamp_min(0)[None], grid, align_corners=True)[0]
 
 
 def com_trajectory(vols, mask, scale=1.0):
@@ -77,37 +108,17 @@ def fit_rotation_axis(traj, pivot):
     traj  : (T, 3) centres of mass, T >= 2
     pivot : (3,) point the body rotates about
 
-    The axis is the normalised sum of r_i x r_j over all frame pairs, where
+    The initial axis is the normalised sum of r_i x r_j over all frame pairs, where
     r_t = pivot - c_t. Each term equals r_i x (c_i - c_j), so the long lever arm
     is what sets the scale, and pairs of well-separated frames -- which sweep the
     largest angle -- dominate the sum while noise averages down. This reduces to
     the classic first-vs-last cross product when T = 2.
 
-    Plane-fitting the trajectory by SVD looks like the natural all-frames
-    estimator but is much worse here: for a shallow arc (60 px lever, 20 deg) the
-    chord is ~21 px while the bulge that defines the plane is under 1 px, so
-    sub-pixel noise swamps it. Benchmarks put the SVD normal 15-45 deg off where
-    the pairwise sum stays within a degree.
-
-    Returns a dict:
-      axis           unit axis, signed by the right-hand rule of the observed motion
-      dispersion     median angle (deg) between individual pair axes and the
-                     consensus; this is the honest "can I trust this axis" number
-      swept_angle    total angle swept about pivot, in degrees
-      out_of_plane   RMS deviation from the fitted plane, in px
-      lever          |pivot - c_0| in px
-      well_defined   True when the axis is trustworthy
-
-    Two limitations are inherent to reading motion off centres of mass, not
-    implementation gaps, and no statistic here can flag them:
-      * a body spinning about its own centre of mass does not move that centre
-        at all, so such rotation is completely invisible;
-      * over a shallow sweep, a screw (rotation plus a rise along the axis)
-        traces almost the same near-straight path as a pure rotation about some
-        other axis. Benchmarked: a 20 deg sweep with a 25 px rise is fitted with
-        dispersion 0.4 deg -- i.e. high apparent confidence -- while the axis is
-        23 deg wrong. Resolving that needs the body's orientation (e.g. aligning
-        the densities frame to frame), not just its centre of mass.
+    Dispersion measures agreement of pairwise lever crosses. An axial pivot
+    offset can bias them all. Use the trajectory plane when its second
+    spatial dimension exceeds both the perpendicular scatter and the estimated
+    frame noise. Otherwise retain the pivot estimate and flag its uncertainty.
+    A COM trajectory alone cannot detect spin in place or exclude screw motion.
     '''
     traj = torch.as_tensor(traj).float()
     pivot = torch.as_tensor(pivot).float()
@@ -122,7 +133,7 @@ def fit_rotation_axis(traj, pivot):
     if float(total.norm()) < 1e-12:                        # no resolvable rotation at all
         axis = _any_perpendicular(lever[0])
         return dict(axis=axis, dispersion=90.0, swept_angle=0.0, out_of_plane=0.0,
-                    lever=float(lever[0].norm()), well_defined=False)
+                    lever=float(lever[0].norm()), well_defined=False, plane_resolved=False)
     axis = total/total.norm()
 
     # how consistent are the individual pair estimates? weight out the near-degenerate
@@ -136,8 +147,20 @@ def fit_rotation_axis(traj, pivot):
     else:
         dispersion = 90.0
 
-    # out-of-plane wander, in px: for a single-axis rotation the coms are coplanar
     centred = traj - traj.mean(dim=0)
+    plane_resolved = False
+    if T >= 4:
+        _, singular, vt = torch.linalg.svd(centred, full_matrices=False)
+        # Third differences suppress smooth arcs. Independent frame noise has
+        # 20 times the per-coordinate variance after this difference.
+        noise = traj.diff(n=3, dim=0).square().mean().sqrt() / np.sqrt(20.)
+        widths = singular / np.sqrt(T)
+        floor = 1e-5 * max(float(widths[0]), 1.)
+        plane_resolved = float(widths[1]) > max(3*float(widths[2]), 3*float(noise), floor)
+        if plane_resolved:
+            normal = vt[-1]
+            axis = -normal if torch.dot(normal, axis) < 0 else normal
+
     out_of_plane = float((centred @ axis).pow(2).mean().sqrt())
 
 
@@ -154,15 +177,17 @@ def fit_rotation_axis(traj, pivot):
             step = -step
         swept += step
 
-    well_defined = dispersion < 15.0 and abs(swept) > 0.5
+    well_defined = plane_resolved and dispersion < 15.0 and abs(swept) > 0.5
     return dict(axis=axis, dispersion=dispersion, swept_angle=swept,
                 out_of_plane=out_of_plane, lever=float(lever[0].norm()),
-                well_defined=well_defined)
+                well_defined=well_defined, plane_resolved=plane_resolved)
 
 
 def _any_perpendicular(v):
     '''Some unit vector perpendicular to v, for the no-motion fallback.'''
     v = torch.as_tensor(v).float()
+    if float(v.norm()) < 1e-12:
+        return v.new_tensor([0., 0., 1.])
     probe = torch.tensor([1., 0., 0.]) if abs(float(v[0])) < 0.9*float(v.norm().clamp(min=1e-12)) \
         else torch.tensor([0., 1., 0.])
     out = torch.cross(v, probe, dim=-1)
@@ -198,14 +223,24 @@ def orientation_from_axis(lever_dir, axis):
     '''
     lever_dir = torch.as_tensor(lever_dir).float()
     axis = torch.as_tensor(axis).float()
-    x = lever_dir - axis*torch.dot(lever_dir, axis)  # make the lever arm exactly perpendicular
-    if float(x.norm()) < 1e-9:  # lever arm parallel to the axis: pick any perpendicular
-        probe = torch.tensor([1., 0., 0.]) if abs(float(axis[0])) < 0.9 else torch.tensor([0., 1., 0.])
-        x = torch.cross(probe, axis, dim=-1)
-    x = x/x.norm().clamp(min=1e-12)
+    if not torch.isfinite(axis).all() or float(axis.norm()) < 1e-12:
+        raise ValueError("Cannot build a body frame from a zero or nonfinite axis")
+    axis = F.normalize(axis, dim=0)
+    y = torch.cross(axis, lever_dir, dim=-1)
+    if float(y.norm()) < 1e-6:
+        y = _any_perpendicular(axis)
+    y = F.normalize(y, dim=0)
+    x = F.normalize(torch.cross(y, axis, dim=-1), dim=0)
     y = torch.cross(axis, x, dim=-1)
-    y = y/y.norm().clamp(min=1e-12)
     return torch.stack([x, y, axis], dim=0)
+
+
+def common_translation(a, b):
+    """Does the relative COM vector stay constant to 1% of the shared motion?"""
+    da, db = a - a[0], b - b[0]
+    relative = float((da - db).norm(dim=-1).max())
+    common = float(((da + db)/2).norm(dim=-1).max())
+    return common > 1e-5 and relative <= max(1e-5, 0.01*common)
 
 
 def interpret_pair(axis_a, axis_b):

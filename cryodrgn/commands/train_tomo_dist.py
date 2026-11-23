@@ -26,7 +26,7 @@ from cryodrgn import dataset
 from cryodrgn import ctf
 
 from cryodrgn.pose import PoseTracker
-from cryodrgn.models import HetOnlyVAE, validate_blend_radius_on_resume
+from cryodrgn.models import HetOnlyVAE, resolve_image_center, validate_blend_radius_on_resume
 from cryodrgn.lattice import Lattice, Grid, CTFGrid
 from cryodrgn.group_stat import GroupStat
 from cryodrgn.beta_schedule import get_beta_schedule, LinearSchedule
@@ -45,6 +45,8 @@ def add_args(parser):
     parser.add_argument('--zaffinedim', type=int, default=4, required=False, help='Dimension of conformation latent variable')
     parser.add_argument('--poses', type=os.path.abspath, required=True, help='Image poses (.pkl)')
     parser.add_argument('--masks', type=os.path.abspath, required=False, help='Masks related parameters (.pkl)')
+    parser.add_argument('--image-center', choices=('grid', 'fft'),
+                        help='Experimental particle centering (new runs: grid; resume: checkpoint)')
     parser.add_argument('--motion-mask', choices=('follow', 'fixed'), default='follow',
                         help='Multi-body data mask: follow body deformation, or fixed with global pose only (default: %(default)s)')
     parser.add_argument('--blend-radius', type=float, default=1.,
@@ -601,6 +603,7 @@ def save_checkpoint(model, optim, posetracker, pose_optimizer, epoch,
     # save model weights
     torch.save({
         'epoch':epoch,
+        'image_center': _unparallelize(model).image_center,
         'model_state_dict':_unparallelize(model).state_dict(),
         'encoder_state_dict':_unparallelize(model.encoder).state_dict(),
         'decoder_state_dict':_unparallelize(model.decoder).state_dict(),
@@ -650,6 +653,7 @@ def save_config(args, dataset, lattice, model, out_config):
                       down_vol_size=model.down_vol_size,
                       Apix=model.decoder.Apix,
                       templateres=model.templateres,
+                      image_center=model.image_center,
                       motion_mask=args.motion_mask,
                       blend_radius=args.blend_radius,
                       encoderres=model.encoderres)
@@ -831,6 +835,8 @@ def main(args):
             flog(f"change templateres from given {t_ori} to {args.templateres}")
 
     activation={"relu": nn.ReLU, "leaky_relu": nn.LeakyReLU}[args.activation]
+    checkpoint = torch.load(args.load, map_location='cpu') if args.load else None
+    args.image_center = resolve_image_center(args.image_center, checkpoint)
     model = HetOnlyVAE(lattice, args.qlayers, args.qdim, args.players, args.pdim,
                 in_dim, args.zdim, encode_mode=args.encode_mode, enc_mask=enc_mask,
                 enc_type=args.pe_type, enc_dim=args.pe_dim, domain=args.domain,
@@ -843,6 +849,7 @@ def main(args):
                 encoderres=args.encoderres,
                 tmp_prefix=args.tmp_prefix,
                 masks_params=masks_params,
+                image_center=args.image_center,
                 motion_mask=args.motion_mask,
                 blend_radius=args.blend_radius,
                 z_affine_dim=args.zaffinedim,
@@ -911,8 +918,6 @@ def main(args):
     if args.load:
         if rank == 0:
             flog('Loading checkpoint from {} and mapping to {}'.format(args.load, local_rank))
-        map_location = {"cuda:0": f"cuda:{local_rank}"}
-        checkpoint = torch.load(args.load, map_location=map_location)
         validate_blend_radius_on_resume(_unparallelize(model.decoder), checkpoint['decoder_state_dict'])
         if rank == 0:
             print(checkpoint.keys())

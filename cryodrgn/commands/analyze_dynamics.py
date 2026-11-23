@@ -8,9 +8,12 @@ or merely drift together (a global motion, useless for multi-body refinement).
 '''
 
 import argparse
+import math
 import os
+
 import torch
-import torch.nn.functional as F
+
+from cryodrgn import mrc
 
 from cryodrgn import utils
 from cryodrgn import starfile
@@ -34,34 +37,37 @@ def load_bodies(masks_star):
     s = starfile.Starfile.load(masks_star)
     prefix = os.path.dirname(masks_star)
     masks, coms, parents = [], [], []
+    mask_apix = None
     for b_i in range(len(s.df)):
         path = os.path.join(prefix, s.df['_rlnBodyMaskName'][b_i])
         assert os.path.isfile(path), f"missing body mask {path}"
         vol = dataset.VolData(path)
+        apix = float(mrc.MRCHeader.parse(path).get_apix())
+        if (apix <= 0 or not math.isfinite(apix) or
+                (mask_apix is not None and not math.isclose(apix, mask_apix, abs_tol=1e-4))):
+            raise ValueError(f"{path}: invalid or inconsistent body mask pixel size {apix}")
+        mask_apix = apix
         masks.append(vol.get())
         coms.append(dynamics.center_of_mass(vol.get())[0])
         parents.append(int(s.df['_rlnBodyRotateRelativeTo'][b_i]) - 1)
-    return torch.stack(masks, dim=0), coms, parents
+    return torch.stack(masks, dim=0), coms, parents, mask_apix
 
 
-def analyze_series(voldir, masks, coms, parents, num_volumes):
+def analyze_series(voldir, masks, coms, parents, num_volumes, mask_apix):
     '''Per-body motion statistics for one volume series.'''
-    vols = []
-    for i in range(num_volumes):
-        path = os.path.join(voldir, f"reference{i}.mrc")
-        if not os.path.isfile(path):
-            return None
-        vols.append(dataset.VolData(path).get())
-
-    scale = masks.shape[-1]/vols[0].shape[-1]
-    m = F.interpolate(masks.unsqueeze(0), vols[0].shape, mode='trilinear').squeeze(0)
+    try:
+        vols, render_apix = dynamics.load_volume_series(voldir, num_volumes)
+    except FileNotFoundError:
+        return None
+    scale = mask_apix / render_apix
+    m = dynamics.register_masks(masks, vols[0].shape[-1], scale)
 
     bodies = []
     for b_i in range(m.shape[0]):
-        traj = dynamics.com_trajectory(vols, m[b_i], scale=scale)
+        traj = dynamics.com_trajectory(vols, m[b_i])
         st = dynamics.trajectory_stats(traj)
-        fit = dynamics.fit_rotation_axis(traj, pivot=coms[parents[b_i]])
-        bodies.append(dict(body=b_i, parent=parents[b_i], **st, **fit))
+        fit = dynamics.fit_rotation_axis(traj, pivot=coms[parents[b_i]] * scale)
+        bodies.append(dict(trajectory=traj, body=b_i, parent=parents[b_i], **st, **fit))
     return bodies
 
 
@@ -77,7 +83,10 @@ def verdict(bodies):
     if len(bodies) == 2:
         pair_angle, pair_kind = dynamics.interpret_pair(bodies[0]['axis'], bodies[1]['axis'])
 
-    if coherence > 1.5 or min(swept) < 0.5:
+    if len(bodies) == 2 and dynamics.common_translation(bodies[0]['trajectory'], bodies[1]['trajectory']):
+        text = 'common translation; no resolved internal motion'
+        score = 0.1
+    elif coherence > 1.5 or min(swept) < 0.5:
         text = 'noise-dominated'
         score = 0.0
     elif pair_kind == 'global drift (parallel)':
@@ -89,6 +98,9 @@ def verdict(bodies):
     elif dispersion > 15.0:
         text = 'moves, but the axis is not consistent'
         score = 0.3
+    elif not all(b['plane_resolved'] for b in bodies):
+        text = 'axis depends on assumed pivot'
+        score = 0.4
     elif asym > 2.0:
         text = 'hinge-like but the two bodies disagree'
         score = 0.5
@@ -104,13 +116,13 @@ def verdict(bodies):
 
 
 def main(args):
-    masks, coms, parents = load_bodies(args.masks)
+    masks, coms, parents, mask_apix = load_bodies(args.masks)
     log(f"{masks.shape[0]} bodies, parents (0-based): {parents}")
 
     rows = []
     for voldir in args.volumes:
         name = os.path.basename(os.path.normpath(voldir))
-        bodies = analyze_series(voldir, masks, coms, parents, args.num_volumes)
+        bodies = analyze_series(voldir, masks, coms, parents, args.num_volumes, mask_apix)
         if bodies is None:
             log(f"{name}: fewer than {args.num_volumes} referenceN.mrc, skipping")
             continue
@@ -145,7 +157,7 @@ def main(args):
     lines.append("swept(min)  smaller of the two bodies' swept angles, in degrees")
     lines.append("coherence   path/displacement of the centre of mass; ~1 is a clean arc, large means it jitters")
     lines.append("asym        ratio of the two bodies' swept angles; a real hinge moves both by similar amounts")
-    lines.append("dispersion  spread of the axis estimated from different frame pairs; small means it is trustworthy")
+    lines.append("dispersion  spread of the axis estimated from different frame pairs; measures agreement for the assumed pivot")
     lines.append("out-of-plane  how far the com strays from the fitted rotation plane; large is not a single axis")
     lines.append("axis-pair   angle between the two bodies' axes; ~180 deg hinge, ~0 deg whole-complex drift")
 

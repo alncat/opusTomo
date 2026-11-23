@@ -140,6 +140,10 @@ git pull
 
 A quick tutorial on small dataset can be found at https://github.com/alncat/opusTomo/wiki/Convert-M's-2D-particle-image-series-to-subtomograms-for-training-OPUS%E2%80%90ET.
 
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/alncat/opusTomo/blob/main/output/jupyter-notebook/opus_et_colab.ipynb)
+
+The [OPUS-ET notebook](output/jupyter-notebook/opus_et_colab.ipynb) loads the matching `config.pkl` and `weights.N.pkl` from an existing run, then exports and previews MRC volumes. To open a local copy in Colab, use **File → Upload notebook**.
+
 **Usage Example:**
 
 In overall, the commands for training in OPUS-ET can be invoked by calling
@@ -262,6 +266,7 @@ The functionality of each argument is explained in the table:
 | --datadir | the root directory before the filename of subtomogram in input starfile |
 | --estpose | estimate a pose correction for each subtomogram during training |
 | --masks | the mask parameters for defining the rigid-body dynamics |
+| --image-center | Centering for experimental subtomograms. All new tomo training runs default to `grid`, which moves the FFT origin to the rotation center before encoding and reconstruction loss (−0.5 render voxel in x, y and z for even boxes). Use `fft` for inputs already centered on the sampling grid. Resume uses the mode in the checkpoint, or `fft` for older checkpoints. Specify a mode to override. |
 | --motion-mask | multi-body data mask behavior: `follow` (default) follows body deformation and global pose; `fixed` follows global pose only. Saved in `config.pkl` under `model_args.motion_mask`. |
 | --blend-radius | scale the width of the gaussian each body's motion is blended on, relative to the radii in ```--masks```. See [multi-body blending width](#blendradius) below. Default is 1 |
 | --ctfalpha | the degree of ctf correction on the experimental subtomogram, the default value is 0, which is equivalent to phase flipping. You can also try value like 0.5, which will further correct the amplitude of FT of subtomogram by the square root of the ctf function|
@@ -496,6 +501,18 @@ To reconstruct trajectories along conformation PC, you need to select a template
 ```
 generates volumes along dpc1, i.e., the first principal component of dynamics latent space, and use the class 2 in kmeans16 for epoch 16 as template. 
 ```--masks``` is optional: when it is omitted the body geometry is read back from the buffers stored in ```weights.*.pkl```, which hold the same values as the pkl written by ```prepare_multi```.
+
+New `prepare_multi` mask files use geometry version 2. Body centers use the geometric
+center of the voxel grid, and lever displacements use the same voxel-to-grid conversion
+as rotation pivots. Regenerate the mask file for a new run to use these conventions.
+Resume an existing run with its original mask file. Volume export uses the checkpoint's
+geometry version, including the legacy convention for unversioned checkpoints.
+
+When preparing from a volume series, both preparation and `analyze_dynamics` register
+the masks using the mask and reference MRC pixel sizes. The axis fit uses the trajectory
+plane when the curvature is resolved above the estimated frame noise. Otherwise it
+reports a pivot-dependent estimate. Pair dispersion measures agreement at that pivot.
+
 You can find volumes in ```/work/sp/defanalyze.16/pc1```.
 
 ```dsdsh eval_vol``` is a wrapper that fills in the paths of a standard analysis directory. Call

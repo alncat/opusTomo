@@ -23,11 +23,39 @@ log = utils.log
 ALIGN_CORNERS = utils.ALIGN_CORNERS
 
 
+def resolve_image_center(requested, checkpoint):
+    """Keep the particle origin convention with the training run on resume."""
+    if requested is not None:
+        return requested
+    if checkpoint is not None:
+        return checkpoint.get('image_center', 'fft')
+    return 'grid'
+
+
+class _SubtomogramPreprocessor:
+    def particle_fft(self, particle, translation):
+        """Prepare one experimental particle before filtering, cropping and rotation."""
+        spectrum = fft.torch_rfft3_center(particle.float(), center=True)
+        spectrum = utils.crop_fft3d(spectrum, self.render_size)*(self.render_size/self.vol_size)**3
+        shift = -translation * self.render_size / self.vol_size
+        if self.image_center == 'grid':
+            crop_start = (self.render_size - self.crop_vol_size) // 2
+            # Positive Fourier phase moves content toward smaller voxel indices.
+            shift = shift + (self.render_size // 2 - crop_start - (self.crop_vol_size - 1)/2)
+        return self.translate_ft3d(spectrum, shift)
+
+    def translate_ft3d(self, img, t):
+        phase = (self.freqs3d @ t.unsqueeze(-2).unsqueeze(-1)).squeeze(-1) * 2 * np.pi
+        return img * torch.view_as_complex(torch.stack((phase.cos(), phase.sin()), dim=-1))
+
+
 def validate_blend_radius_on_resume(decoder, decoder_state):
     """Keep a resumed multi-body decoder's trained motion blending width."""
     saved_radius = decoder_state.get("radius")
     if saved_radius is None:
         return
+    if int(decoder_state.get("geometry_version", 1)) != int(getattr(decoder, "geometry_version", 1)):
+        raise ValueError("Resume with --masks prepared using the checkpoint's geometry version.")
     current_radius = getattr(decoder, "radius", None)
     if (current_radius is None or current_radius.shape != saved_radius.shape or
             not torch.allclose(current_radius, saved_radius.to(current_radius.device))):
@@ -74,8 +102,11 @@ class HetOnlyVAE(nn.Module):
             ctf_beta=1.,
             normalize_ctf=False,
             rank=0,
-            estimate_pose=False, motion_mask='follow'):
+            estimate_pose=False, motion_mask='follow', image_center='grid'):
         super(HetOnlyVAE, self).__init__()
+        if image_center not in ('fft', 'grid'):
+            raise ValueError(f"Unknown particle image center: {image_center}")
+        self.image_center = image_center
         self.lattice = lattice
         self.zdim = zdim
         self.in_dim = in_dim
@@ -140,7 +171,7 @@ class HetOnlyVAE(nn.Module):
         elif encode_mode == 'grad':
             self.encoder = Encoder(self.zdim, lattice.D, crop_vol_size=self.encoder_crop_size,
                                    in_mask=ref_vol, window_r=self.window_r, render_size=self.encoder_image_size,
-                                   masks_params=masks_params, z_affine_dim=self.z_affine_dim, encoderres=self.encoderres, rank=rank)
+                                   masks_params=masks_params, z_affine_dim=self.z_affine_dim, encoderres=self.encoderres, rank=rank, image_center=image_center)
             self.fixed_deform = True
         else:
             raise RuntimeError('Encoder mode {} not recognized'.format(encode_mode))
@@ -164,7 +195,7 @@ class HetOnlyVAE(nn.Module):
                                    masks_params=self.masks_params, num_bodies=self.num_bodies, affine_dim=self.z_affine_dim,
                                    blend_radius=self.blend_radius,
                                    ctf_alpha=self.ctf_alpha, ctf_beta=self.ctf_beta, normalize_ctf=self.normalize_ctf, rank=rank,
-                                   estimate_pose=self.estimate_pose, motion_mask=motion_mask)
+                                   estimate_pose=self.estimate_pose, motion_mask=motion_mask, image_center=image_center)
 
     @classmethod
     def load(self, config, weights=None, device=None):
@@ -200,7 +231,7 @@ class HetOnlyVAE(nn.Module):
                           enc_dim=c['pe_dim'],
                           domain=c['domain'],
                           activation=activation,
-                          motion_mask=c.get('motion_mask', 'follow'))
+                          motion_mask=c.get('motion_mask', 'follow'), image_center=c.get('image_center', 'fft'))
         if weights is not None:
             ckpt = torch.load(weights)
             model.load_state_dict(ckpt['model_state_dict'])
@@ -382,7 +413,7 @@ def get_decoder(in_dim, D, layers, dim, domain, enc_type, enc_dim=None, activati
                 symm=None, ctf_grid=None, fixed_deform=False, deform_emb_size=2, render_size=140,
                 down_vol_size=140, tmp_prefix="ref", masks_params=None, num_bodies=0, affine_dim=4,
                 blend_radius=1.,
-                ctf_alpha=0, ctf_beta=1, normalize_ctf=False, rank=0, estimate_pose=False, motion_mask='follow'):
+                ctf_alpha=0, ctf_beta=1, normalize_ctf=False, rank=0, estimate_pose=False, motion_mask='follow', image_center='grid'):
     if enc_type == 'none':
         if domain == 'hartley':
             model = ResidLinearMLP(in_dim, layers, dim, 1, activation)
@@ -399,7 +430,7 @@ def get_decoder(in_dim, D, layers, dim, domain, enc_type, enc_dim=None, activati
                               down_vol_size=down_vol_size, tmp_prefix=tmp_prefix, masks_params=masks_params, num_bodies=num_bodies,
                               affine_dim=affine_dim, blend_radius=blend_radius,
                               ctf_alpha=ctf_alpha, ctf_beta=ctf_beta, normalize_ctf=normalize_ctf, rank=rank,
-                              estimate_pose=estimate_pose, motion_mask=motion_mask)
+                              estimate_pose=estimate_pose, motion_mask=motion_mask, image_center=image_center)
     else:
         model = PositionalDecoder if domain == 'hartley' else FTPositionalDecoder
         return model(in_dim, D, layers, dim, activation, enc_type=enc_type, enc_dim=enc_dim)
@@ -538,10 +569,11 @@ class AffineMixWeight(nn.Module):
         out = self.upsample(init_vol)
         return out
 
-class Encoder(nn.Module):
+class Encoder(_SubtomogramPreprocessor, nn.Module):
     def __init__(self, zdim, D, crop_vol_size, in_mask=None, window_r=None, render_size=None,
-                 masks_params=None, z_affine_dim=4, encoderres=12, rank=0):
+                 masks_params=None, z_affine_dim=4, encoderres=12, rank=0, image_center='grid'):
         super(Encoder, self).__init__()
+        self.image_center = image_center
 
         self.zdim = zdim
         self.inchannels = 1
@@ -686,28 +718,6 @@ class Encoder(nn.Module):
         img = img*torch.exp(-s2*bfactor*np.pi**2)
         return img
 
-    def translate_ft3d(self, img, t):
-        '''
-        Inputs:
-            img: FT of image (B x img_dims x 3)
-            t: shift in pixels (B x T x 3)
-        Returns:
-            Shifted images (B x T x img_dims x 2)
-        '''
-        # F'(k) = exp(-2*pi*k*x0)*F(k)
-        coords = self.freqs3d #(D, H, W, 3)
-        t = t.unsqueeze(-2).unsqueeze(-1) # BxCx1x3x1 to be able to do bmm
-        #print(t.shape)
-        tfilt = coords @ t * 2 * np.pi # BxCxHxWx1
-        tfilt = tfilt.squeeze(-1) # BxCxHxW
-        #print(coords.shape, t.shape, tfilt.shape)
-        c = torch.cos(tfilt) # BxHxW
-        s = torch.sin(tfilt) # BxHxN
-        phase_shift = torch.view_as_complex(torch.stack([c, s], -1))#.unsqueeze(1)
-        #phase_shift = phase_shift.to(img.get_device())
-        #print(t.shape, img.shape, phase_shift.shape)
-        return (img*phase_shift)
-
     def forward(self, x, rots, trans, losslist=[], eulers=None, snr=1., body_euler=None, body_trans=None, ctf_embedding=None):
         #3d to 3d suppose x is list of (N, 1, D, H, W)
         #print(len(x), eulers.get_device())
@@ -758,17 +768,7 @@ class Encoder(nn.Module):
             x_i = x[i:i+1].float()
             # downsample volume if render_size < vol_size
             if self.render_size <= self.vol_size:
-                x_fft = fft.torch_rfft3_center(x_i, center=True)
-                # Uncomment if you want to check the FT of subtomogram
-                #if i == 0:
-                #    ref_fft_to_write = x_fft.abs()
-                #    mrc.write("fft" + str(x_fft.get_device()) + ".mrc", ref_fft_to_write.squeeze().detach().cpu().numpy(), Apix=1., is_vol=True)
-                x_fft = utils.crop_fft3d(x_fft, self.render_size)*(self.render_size/self.vol_size)**3
-                x_fft = self.translate_ft3d(x_fft, -trans[i:i+1]*self.render_size/self.vol_size)
-                # x_i_ori is the original image after shifting
-                #x_i_ori = fft.torch_irfft3_center(x_fft, center=True)
-                #x_i_ori = utils.crop_vol(x_i_ori, self.crop_vol_size)
-                #x3d_center.append(x_i_ori.squeeze(1))
+                x_fft = self.particle_fft(x_i, trans[i:i+1])
                 b_factor = 0.5*np.random.rand() - 0.125
                 x_fft_b = self.bfactor_blurring(x_fft, b_factor)
                 # x_i is randomly blurred
@@ -935,32 +935,6 @@ class SpatialTransformer(nn.Module):
             zero = torch.zeros_like(trans)[..., :1]
             trans = torch.cat([trans, zero], dim=-1)
         return (self.grid + trans) @ rot #(1, 1, H, W, D, 3) @ (N, 1, 1, 1, 3, 3)
-
-    def multi_body_displace(self, rot_resi, coms, trans, tbody, radius=None):
-        # tbody should be added to grid
-        zero = torch.zeros_like(tbody)[..., :1]
-        tbody = tbody*self.scale
-        #tbody = torch.cat([tbody, zero], dim=-1)*self.scale #(n, 3)
-        tcom = -coms.unsqueeze(1) #@ torch.transpose(rot_ori.squeeze(1).squeeze(1), -1, -2) #coms: (n, 1, 3) x rot_resi: (n, 3, 3)
-        #tbody_r = (tbody.unsqueeze(1) @ rot_resi.detach()).squeeze(1)
-        #print(tbody_r)
-        tcom = tcom*self.scale
-        rot = rot_resi.unsqueeze(1).unsqueeze(1) #(1, 1, 1, 3, 3) x (n, 1, 1, 3, 3)
-        #map tbody to image frame tbody_img = tbody_r @ rot_resi.T @ rot_ori.T
-        tbody_img = ((tbody).unsqueeze(1) @ torch.transpose(rot.squeeze(1).squeeze(1), -1, -2)).squeeze(1)
-        #roted = (self.grid + (tcom + (trans*self.scale + tbody).unsqueeze(1)).unsqueeze(1).unsqueeze(1)) @ rot #+ (coms*self.scale).unsqueeze(1).unsqueeze(1).unsqueeze(1)
-        roted = (self.grid + (tcom + (trans*self.scale).unsqueeze(1)).unsqueeze(1).unsqueeze(1)) @ rot + tbody.unsqueeze(1).unsqueeze(1).unsqueeze(1)
-        grid_size = self.templateres
-        assert roted.shape == torch.Size([coms.shape[0], grid_size, grid_size, grid_size, 3])
-        #resample weight to new frame
-        radius = radius.unsqueeze(1).unsqueeze(1).unsqueeze(1) * self.scale
-        #mask_weights = roted - (coms*self.scale).unsqueeze(1).unsqueeze(1).unsqueeze(1)
-        #mask_weights = torch.exp(-(roted.detach().pow(2).sum(dim=-1, keepdim=True))*0.5/radius**2) + 1e-5
-        mask_weights = torch.exp(-1.5*(roted.detach().pow(2)/radius**2).sum(dim=-1, keepdim=True)) + 1e-5
-        mask_weights /= mask_weights.sum(dim=0, keepdim=True)
-        assert mask_weights.shape == torch.Size([coms.shape[0], grid_size, grid_size, grid_size, 1])
-        body_grid = (mask_weights*(roted + (coms*self.scale).unsqueeze(1).unsqueeze(1).unsqueeze(1))).sum(dim=0, keepdim=True)
-        return body_grid, tbody_img
 
     def multi_body_grid(self, rot_ori, rot_resi, coms, trans, tbody, radius=None, axes=None, encode=False, save=None, Apix=1.):
         # tbody should be added to grid
@@ -1132,16 +1106,17 @@ class SpatialTransformer(nn.Module):
 
         return F.grid_sample(src, new_locs, align_corners=ALIGN_CORNERS, mode=self.mode)
 
-class VanillaDecoder(nn.Module):
+class VanillaDecoder(_SubtomogramPreprocessor, nn.Module):
     def __init__(self, D, in_vol=None, Apix=1., template_type=None, templateres=256, warp_type=None, symm_group=None,
                  ctf_grid=None, fixed_deform=False, deform_emb_size=2, zdim=8, render_size=140,
                  use_fourier=False, down_vol_size=140, tmp_prefix="ref", masks_params=None, num_bodies=0, affine_dim=4,
                  blend_radius=1.,
-                 ctf_alpha=0., ctf_beta=1., normalize_ctf=False, rank=0, estimate_pose=False, motion_mask='follow'):
+                 ctf_alpha=0., ctf_beta=1., normalize_ctf=False, rank=0, estimate_pose=False, motion_mask='follow', image_center='grid'):
         super(VanillaDecoder, self).__init__()
         if motion_mask not in ('follow', 'fixed'):
             raise ValueError(f'Unknown motion_mask mode: {motion_mask}')
         self.motion_mask = motion_mask
+        self.image_center = image_center
         self.D = D
         self.vol_size = (D - 1)
         self.Apix = Apix
@@ -1200,6 +1175,11 @@ class VanillaDecoder(nn.Module):
                     log(f"decoder: the output size, aka, render_size {self.render_size}, crop_vol_size, aka, the size before padding {self.crop_vol_size}, scale {self.scale}")
                 if masks_params is not None:
                     self.num_bodies = masks_params["com_bodies"].shape[0]
+                    version = int(masks_params.get("geometry_version", 1))
+                    if version not in (1, 2):
+                        raise ValueError(f"Unsupported body geometry version {version}")
+                    if version == 2:
+                        self.register_buffer("geometry_version", torch.tensor(version))
                     #remove com from relatives
                     self.register_buffer("in_relatives", (masks_params["in_relatives"] - masks_params["com_bodies"])/self.vol_size)
                     self.register_buffer("rotate_directions", masks_params["rotate_directions"]/self.vol_size)
@@ -1296,6 +1276,14 @@ class VanillaDecoder(nn.Module):
 
         self.warp_type = warp_type
 
+    def body_displacement(self, rotation):
+        """Convert a lever rotation in the local frame to a sampling-grid displacement."""
+        rotation = self.orient_bodiesT @ rotation @ self.orient_bodies
+        lever = self.rotate_directions.unsqueeze(-1)
+        displacement = (rotation @ lever - lever).squeeze(-1)
+        # Unversioned checkpoints learned the old displacement amplitude.
+        return displacement * self.scale if hasattr(self, "geometry_version") else displacement
+
     def sample_motion_mask(self, affine_grid, global_rot, global_trans):
         """Sample the data mask with global pose and optional body deformation."""
         grid = affine_grid if self.motion_mask == 'follow' else self.transformer.rotate(global_rot)
@@ -1313,28 +1301,6 @@ class VanillaDecoder(nn.Module):
         tilt_angle = torch.atan2(self.freqs3d[..., 2], self.freqs3d[..., 0])
         img = img*torch.exp(-s2*bfactor*np.pi**2*tilt_angle.abs())
         return img
-
-    def translate_ft3d(self, img, t):
-        '''
-        Inputs:
-            img: FT of image (B x img_dims x 3)
-            t: shift in pixels (B x T x 3)
-        Returns:
-            Shifted images (B x T x img_dims x 2)
-        '''
-        # F'(k) = exp(-2*pi*k*x0)*F(k)
-        coords = self.freqs3d #(D, H, W, 3)
-        t = t.unsqueeze(-2).unsqueeze(-1) # BxCx1x3x1 to be able to do bmm
-        #print(t.shape)
-        tfilt = coords @ t * 2 * np.pi # BxCxHxWx1
-        tfilt = tfilt.squeeze(-1) # BxCxHxW
-        #print(coords.shape, t.shape, tfilt.shape)
-        c = torch.cos(tfilt) # BxHxW
-        s = torch.sin(tfilt) # BxHxN
-        phase_shift = torch.view_as_complex(torch.stack([c, s], -1))#.unsqueeze(1)
-        #phase_shift = phase_shift.to(img.get_device())
-        #print(t.shape, img.shape, phase_shift.shape)
-        return (img*phase_shift)
 
     def symmetrise_template(self, template, grid):
         B = template.shape[0]
@@ -1550,9 +1516,7 @@ class VanillaDecoder(nn.Module):
             mask_sums.append(self.mask_sum)
             ref_i = ref_fft[i:i+1,...]
             #down sample and shift subtomogram
-            x_fft = fft.torch_rfft3_center(ref_i.float(), center=True)
-            x_fft = utils.crop_fft3d(x_fft, self.render_size)*(self.render_size/self.vol_size)**3
-            ref_i_ft = self.translate_ft3d(x_fft, -trans[i:i+1]*self.render_size/self.vol_size)
+            ref_i_ft = self.particle_fft(ref_i, trans[i:i+1])
 
             #ctf correction by phase flipping and sqrt of ctf, sqrt(ctf)*ctf.sign()
             #print(ref_i_ft.shape, c.shape)
@@ -1632,9 +1596,7 @@ class VanillaDecoder(nn.Module):
                     rot_resi_i = self.orient_bodiesT @ rot_resi_i[:self.num_bodies, ...] @ self.orient_bodies
                     #rot_resi_i = self.principal_axesT @ rot_resi_i[:self.num_bodies, ...] @ self.principal_axes
                     # rotate com according to rotate direction
-                    body_trans_i = self.orient_bodiesT @ body_trans_i[:self.num_bodies, ...] @ self.orient_bodies
-                    body_trans_i = (body_trans_i @ self.rotate_directions.unsqueeze(-1)) - self.rotate_directions.unsqueeze(-1)
-                    body_trans_i = body_trans_i.squeeze(-1)
+                    body_trans_i = self.body_displacement(body_trans_i[:self.num_bodies])
                     #zero_eulers = torch.zeros_like(euler01)
                     #local_sample = self.get_particle_hopfs(zero_eulers, hp_order=32, depth=0) #hp_order=64, depth=0)
                     #rot = lie_tools.hopf_to_SO3(local_sample).unsqueeze(1).unsqueeze(1)
@@ -1869,9 +1831,7 @@ class VanillaDecoder(nn.Module):
 
                 rot_resi_i = self.orient_bodiesT @ rot_resi_i[:self.num_bodies, ...] @ self.orient_bodies
                 # rotate com according to rotate direction
-                body_trans_i = self.orient_bodiesT @ body_trans_i[:self.num_bodies, ...] @ self.orient_bodies
-                body_trans_i = (body_trans_i @ self.rotate_directions.unsqueeze(-1)) - self.rotate_directions.unsqueeze(-1) #+ self.in_relatives.unsqueeze(-1)
-                body_trans_i = body_trans_i.squeeze(-1)
+                body_trans_i = self.body_displacement(body_trans_i[:self.num_bodies])
                 zero_3d = torch.zeros(1, 3).to(body_quat_i.device)
                 # axes must be passed here exactly as in the training forward pass: without it
                 # multi_body_grid takes the branch that divides the k-th BOX-axis component by
@@ -1888,8 +1848,9 @@ class VanillaDecoder(nn.Module):
             elif self.transformer.templateres != self.templateres:
                 #resample
                 template = self.transformer.sample(template)
-                if self.ref_mask is not None:
-                    mask = self.transformer.sample(self.ref_mask)
+                ref_mask = getattr(self, "ref_mask", None)
+                if ref_mask is not None:
+                    mask = self.transformer.sample(ref_mask)
                     template *= mask # apply mask
             template = template.squeeze(0).squeeze(0)
         else:

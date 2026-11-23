@@ -88,7 +88,7 @@ def masks_params_from_checkpoint(decoder_state, vol_size, blend_radius=1.):
         raise ValueError(f'the checkpoint is multi-body but is missing the mask buffers '
                          f'{missing}; pass --masks <mask_params.pkl> instead')
     com = decoder_state['com_bodies']
-    return dict(com_bodies=com,
+    return dict(geometry_version=int(decoder_state.get("geometry_version", 1)), com_bodies=com,
                 in_relatives=decoder_state['in_relatives']*vol_size + com,
                 rotate_directions=decoder_state['rotate_directions']*vol_size,
                 orient_bodies=decoder_state['orient_bodies'],
@@ -177,6 +177,8 @@ def main(args):
         log('blend_radius from config.pkl: {}'.format(blend_radius))
     if args.masks:
         masks_params = torch.load(args.masks, map_location=device)
+        if decoder_state is not None and "principal_axes" in decoder_state:
+            masks_params["geometry_version"] = int(decoder_state.get("geometry_version", 1))
     elif args.num_bodies > 0 and decoder_state is not None:
         masks_params = masks_params_from_checkpoint(decoder_state, D - 1, blend_radius)
         log('--masks was not given; rebuilt the {}-body mask parameters from the buffers in '
@@ -203,6 +205,7 @@ def main(args):
                 deform_emb_size=args.deform_size, downfrac=downfrac,
                 templateres=templateres, window_r=window_r, masks_params=masks_params,
                 num_bodies=args.num_bodies, z_affine_dim=z_affine_dim,
+                image_center=cfg['model_args'].get('image_center', 'fft'),
                 blend_radius=blend_radius, motion_mask=cfg['model_args'].get('motion_mask', 'follow'))
 
     vanilla = args.pe_type == "vanilla"
@@ -283,9 +286,8 @@ def main(args):
         if args.deform:
             assert args.template_z is not None, "--deform requires --template-z"
             assert args.template_z_ind is not None, "--deform requires --template-z-ind"
-            # atleast_2d for the same reason as the z file below: a single-row template
-            # loads as 1-D and the row index below would fail
-            template_z = np.atleast_2d(np.loadtxt(args.template_z))
+            # Keep rows and columns distinct, including one-dimensional template latents.
+            template_z = np.loadtxt(args.template_z, ndmin=2)
             len_template = template_z.shape[0]
             assert args.template_z_ind < len_template, f"template-z-ind {args.template_z_ind} must be smaller than {len_template}"
             template_z = torch.tensor(template_z[args.template_z_ind, :]).float().to(device)
@@ -301,9 +303,7 @@ def main(args):
         else:
             if vanilla:
                 #z = utils.load_pkl(args.zfile)
-                # atleast_2d: a single-row zfile loads as 1-D, and iterating it below would
-                # yield 0-d scalars instead of one z vector
-                z = np.atleast_2d(np.loadtxt(args.zfile))
+                z = np.loadtxt(args.zfile, ndmin=2)
                 z = torch.tensor(z).float().to(device)
             else:
                 z = np.loadtxt(args.zfile).reshape(-1, zdim)
