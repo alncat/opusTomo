@@ -26,7 +26,7 @@ from cryodrgn import dataset
 from cryodrgn import ctf
 
 from cryodrgn.pose import PoseTracker
-from cryodrgn.models import HetOnlyVAE, resolve_image_center, validate_blend_radius_on_resume
+from cryodrgn.models import HetOnlyVAE, resolve_image_center, resolve_max_logstd, validate_blend_radius_on_resume
 from cryodrgn.lattice import Lattice, Grid, CTFGrid
 from cryodrgn.group_stat import GroupStat
 from cryodrgn.beta_schedule import get_beta_schedule, LinearSchedule
@@ -105,6 +105,9 @@ def add_args(parser):
     group.add_argument('--lamb', type=float, default=1.0, help='restraint strength for umap prior (default: %(default)s)')
     group.add_argument('--downfrac', type=float, default=1.0, help='downsample to (default: %(default)s) of original size')
     group.add_argument('--templateres', type=int, default=160, help='define the output size of 3d volume (default: %(default)s)')
+    group.add_argument('--max-logstd', type=float, metavar='LOG_STD',
+                       help='Upper bound on grad encoder posterior log standard deviation. '
+                            'Default off on new runs, inherited on resume. Pass inf to disable.')
     group.add_argument('--encoderres', type=int, default=12, help='define the dimension of intermediate activations of encoder (default: %(default)s)')
     group.add_argument('--bfactor', type=float, default=4., help='apply bfactor (default: %(default)s) to reconstruction')
     group.add_argument('--beta', default='cos', help='Choice of beta schedule')
@@ -566,6 +569,7 @@ def save_checkpoint(model, optim, posetracker, pose_optimizer, epoch,
     # save model weights
     torch.save({
         'epoch':epoch,
+        'max_logstd': _unparallelize(model).max_logstd,
         'image_center': _unparallelize(model).image_center,
         'model_state_dict':_unparallelize(model).state_dict(),
         'encoder_state_dict':_unparallelize(model.encoder).state_dict(),
@@ -616,6 +620,7 @@ def save_config(args, dataset, lattice, model, out_config):
                       down_vol_size=model.down_vol_size,
                       Apix=model.decoder.Apix,
                       templateres=model.templateres,
+                      max_logstd=model.max_logstd,
                       image_center=model.image_center,
                       motion_mask=args.motion_mask,
                       blend_radius=args.blend_radius,
@@ -787,6 +792,7 @@ def main(args):
 
     activation={"relu": nn.ReLU, "leaky_relu": nn.LeakyReLU}[args.activation]
     checkpoint = torch.load(args.load, map_location='cpu') if args.load else None
+    args.max_logstd = resolve_max_logstd(args.max_logstd, checkpoint)
     args.image_center = resolve_image_center(args.image_center, checkpoint)
     model = HetOnlyVAE(lattice, args.qlayers, args.qdim, args.players, args.pdim,
                 in_dim, args.zdim, encode_mode=args.encode_mode, enc_mask=enc_mask,
@@ -804,6 +810,7 @@ def main(args):
                 motion_mask=args.motion_mask,
                 blend_radius=args.blend_radius,
                 z_affine_dim=args.zaffinedim,
+                max_logstd=args.max_logstd,
                 ctf_alpha=args.ctfalpha,
                 ctf_beta=args.ctfbeta,
                 normalize_ctf=args.normalizectf,

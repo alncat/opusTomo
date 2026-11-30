@@ -32,6 +32,17 @@ def resolve_image_center(requested, checkpoint):
     return 'grid'
 
 
+def resolve_max_logstd(requested, checkpoint=None):
+    """Resolve the posterior log-scale ceiling, including an explicit CLI override."""
+    if requested is None and checkpoint is not None:
+        requested = checkpoint.get('max_logstd')
+    if requested is None or requested == np.inf:
+        return None
+    if not np.isfinite(requested):
+        raise ValueError("--max-logstd must be finite, or inf to disable it")
+    return requested
+
+
 class _SubtomogramPreprocessor:
     def particle_fft(self, particle, translation):
         """Prepare one experimental particle before filtering, cropping and rotation."""
@@ -102,11 +113,14 @@ class HetOnlyVAE(nn.Module):
             ctf_beta=1.,
             normalize_ctf=False,
             rank=0,
-            estimate_pose=False, motion_mask='follow', image_center='grid'):
+            estimate_pose=False, motion_mask='follow', image_center='grid', max_logstd=None):
         super(HetOnlyVAE, self).__init__()
         if image_center not in ('fft', 'grid'):
             raise ValueError(f"Unknown particle image center: {image_center}")
         self.image_center = image_center
+        self.max_logstd = resolve_max_logstd(max_logstd)
+        if self.max_logstd is not None and encode_mode != 'grad':
+            raise ValueError("--max-logstd requires --encode-mode grad")
         self.lattice = lattice
         self.zdim = zdim
         self.in_dim = in_dim
@@ -171,7 +185,8 @@ class HetOnlyVAE(nn.Module):
         elif encode_mode == 'grad':
             self.encoder = Encoder(self.zdim, lattice.D, crop_vol_size=self.encoder_crop_size,
                                    in_mask=ref_vol, window_r=self.window_r, render_size=self.encoder_image_size,
-                                   masks_params=masks_params, z_affine_dim=self.z_affine_dim, encoderres=self.encoderres, rank=rank, image_center=image_center)
+                                   masks_params=masks_params, z_affine_dim=self.z_affine_dim, encoderres=self.encoderres, rank=rank, image_center=image_center,
+                                   max_logstd=self.max_logstd)
             self.fixed_deform = True
         else:
             raise RuntimeError('Encoder mode {} not recognized'.format(encode_mode))
@@ -231,6 +246,7 @@ class HetOnlyVAE(nn.Module):
                           enc_dim=c['pe_dim'],
                           domain=c['domain'],
                           activation=activation,
+                          max_logstd=c.get('max_logstd'),
                           motion_mask=c.get('motion_mask', 'follow'), image_center=c.get('image_center', 'fft'))
         if weights is not None:
             ckpt = torch.load(weights)
@@ -571,8 +587,11 @@ class AffineMixWeight(nn.Module):
 
 class Encoder(_SubtomogramPreprocessor, nn.Module):
     def __init__(self, zdim, D, crop_vol_size, in_mask=None, window_r=None, render_size=None,
-                 masks_params=None, z_affine_dim=4, encoderres=12, rank=0, image_center='grid'):
+                 masks_params=None, z_affine_dim=4, encoderres=12, rank=0, image_center='grid', max_logstd=None):
         super(Encoder, self).__init__()
+        self.max_logstd = resolve_max_logstd(max_logstd)
+        if rank == 0 and self.max_logstd is not None:
+            log(f"encoder: maximum posterior logstd {self.max_logstd}")
         self.image_center = image_center
 
         self.zdim = zdim
@@ -838,9 +857,14 @@ class Encoder(_SubtomogramPreprocessor, nn.Module):
         enc2 = enc2.view(B, self.out_dim ** 3 *self.out_channels)
         encs = self.down3(enc2)
 
+        return self.posterior(encs, losslist)
+
+    def posterior(self, encs, losslist):
         mu = self.mu(encs)
         if self.training:
             logstd = self.logstd(encs)
+            if self.max_logstd is not None:
+                logstd = logstd.clamp(max=self.max_logstd)
             z = mu + torch.exp(logstd) * torch.randn(*logstd.size(), device=logstd.device)
             #z = mu
         else:
