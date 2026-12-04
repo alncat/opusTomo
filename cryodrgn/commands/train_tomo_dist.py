@@ -24,6 +24,7 @@ from cryodrgn import fft
 from cryodrgn import lie_tools
 from cryodrgn import dataset
 from cryodrgn import ctf
+from cryodrgn.grad_clip import OnlineGradClip, add_online_grad_clip_args
 
 from cryodrgn.pose import PoseTracker
 from cryodrgn.models import HetOnlyVAE, resolve_image_center, resolve_max_logstd, validate_blend_radius_on_resume
@@ -109,6 +110,7 @@ def add_args(parser):
     group.add_argument('--lamb', type=float, default=1.0, help='restraint strength for umap prior (default: %(default)s)')
     group.add_argument('--downfrac', type=float, default=1.0, help='downsample to (default: %(default)s) of original size')
     group.add_argument('--templateres', type=int, default=160, help='define the output size of 3d volume (default: %(default)s)')
+    add_online_grad_clip_args(group)
     group.add_argument('--max-logstd', type=float, metavar='LOG_STD',
                        help='Upper bound on grad encoder posterior log standard deviation. '
                             'Default off on new runs, inherited on resume. Pass inf to disable.')
@@ -162,7 +164,7 @@ def train_batch(model, lattice, y, yt, rot, trans, optim, beta,
                 ctf_params=None, yr=None, use_amp=False, save_image=False, vanilla=True,
                 group_stat=None, do_scale=False, it=None, enc=None,
                 args=None, euler=None, posetracker=None, data=None, backward=True, update_params=True,
-                snr2=1., body_poses=None, ctf_filename=None, rank=0, world_size=1):
+                snr2=1., body_poses=None, ctf_filename=None, rank=0, world_size=1, grad_clipper=None):
 
     if backward:
         model.train()
@@ -201,6 +203,8 @@ def train_batch(model, lattice, y, yt, rot, trans, optim, beta,
     if backward:
         loss.backward()
     if update_params:
+        if grad_clipper is not None:
+            grad_clipper.clip(optim, log_update=rank == 0)
         optim.step()
         optim.zero_grad()
     return z_mu, loss.item(), gen_loss.item(), snr.item(), losses['l2'].mean().item(), losses['tvl2'].mean().item(), \
@@ -601,10 +605,11 @@ def eval_z(model, lattice, data, batch_size, device, trans=None, use_tilt=False,
     return z_mu_all, z_logvar_all
 
 def save_checkpoint(model, optim, posetracker, pose_optimizer, epoch,
-                    z_mu, z_logvar, out_weights, out_z, vanilla=False, pose_encoder=None, out_pose=""):
+                    z_mu, z_logvar, out_weights, out_z, vanilla=False, pose_encoder=None, out_pose="", grad_clipper=None):
     '''Save model weights, latent encoding z, and decoder volumes'''
     # save model weights
     torch.save({
+        'online_grad_clip': grad_clipper.state_dict() if grad_clipper is not None else None,
         'epoch':epoch,
         'max_logstd': _unparallelize(model).max_logstd,
         'image_center': _unparallelize(model).image_center,
@@ -665,6 +670,8 @@ def save_config(args, dataset, lattice, model, out_config):
     config = dict(dataset_args=dataset_args,
                   lattice_args=lattice_args,
                   model_args=model_args)
+    config['online_grad_clip'] = bool(args.online_grad_clip)
+    config['grad_clip_quantile'] = args.grad_clip_quantile
     config['seed'] = args.seed
     with open(out_config,'wb') as f:
         pickle.dump(config, f)
@@ -841,6 +848,10 @@ def main(args):
 
     activation={"relu": nn.ReLU, "leaky_relu": nn.LeakyReLU}[args.activation]
     checkpoint = torch.load(args.load, map_location='cpu') if args.load else None
+    clip_state = checkpoint.get('online_grad_clip') if checkpoint is not None else None
+    grad_clipper = OnlineGradClip.restore(args.online_grad_clip, clip_state, args.grad_clip_quantile)
+    args.online_grad_clip = grad_clipper is not None
+    args.grad_clip_quantile = grad_clipper.quantile if grad_clipper is not None else None
     args.max_logstd = resolve_max_logstd(args.max_logstd, checkpoint)
     args.image_center = resolve_image_center(args.image_center, checkpoint)
     model = HetOnlyVAE(lattice, args.qlayers, args.qdim, args.players, args.pdim,
@@ -1095,7 +1106,8 @@ def main(args):
                                               save_image=save_image, group_stat=group_stat,
                                               it=batch_it, enc=None,
                                               args=args, euler=euler,
-                                              posetracker=posetracker, data=data, update_params=(update_it%args.accum_step == args.accum_step - 1),
+                                              posetracker=posetracker, data=data, grad_clipper=grad_clipper,
+                                              update_params=(update_it%args.accum_step == args.accum_step - 1),
                                               snr2=snr_ema, body_poses=(body_euler, body_trans), ctf_filename=ctf_filename, rank=rank, world_size=world_size)
             update_it += 1
             if do_pose_sgd and epoch >= args.pretrain:
@@ -1217,7 +1229,8 @@ def main(args):
                 z_logvar = None
 
                 save_checkpoint(model, optim, posetracker, pose_optimizer,
-                                epoch, z_mu, z_logvar, out_weights, out_z, vanilla=vanilla, out_pose=out_pose)
+                                epoch, z_mu, z_logvar, out_weights, out_z, vanilla=vanilla, out_pose=out_pose,
+                                grad_clipper=grad_clipper)
             if args.do_pose_sgd and epoch >= args.pretrain:
                 out_pose = '{}/pose.{}.pkl'.format(args.outdir, epoch)
                 posetracker.save(out_pose)
