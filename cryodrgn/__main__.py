@@ -1,10 +1,10 @@
-'''CryoDRGN neural network reconstruction'''
+'''OPUS-ET neural network reconstruction'''
 
 def main():
     import argparse, os
     parser = argparse.ArgumentParser(description=__doc__)
     import cryodrgn
-    parser.add_argument('--version', action='version', version='cryoDRGN '+cryodrgn.__version__)
+    parser.add_argument('--version', action='version', version='OPUS-ET ' + cryodrgn.__version__)
 
     import cryodrgn.commands.downsample
     import cryodrgn.commands.preprocess

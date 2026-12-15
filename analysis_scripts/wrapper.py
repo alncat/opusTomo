@@ -1,6 +1,18 @@
-# mypackage/myscript_wrapper.py
-import subprocess
 import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def _run(cmd):
+    result = subprocess.run(cmd, env=dict(os.environ, OPUS_ET_PYTHON=sys.executable))
+    if result.returncode:
+        raise SystemExit(result.returncode)
+
+
+def _run_shell(script, *args):
+    _run(['bash', Path(__file__).with_name(script), *map(str, args)])
+
 
 class eval_vol:
     @classmethod
@@ -20,16 +32,8 @@ class eval_vol:
 
     @classmethod
     def main(cls, args):
-        script_path = os.path.join(os.path.dirname(__file__), 'eval_vol.sh')
-        if args.flip:
-            flip='--flip'
-        else:
-            flip=''
+        params = [args.resdir, args.N, args.method, args.num, args.apix]
         if args.method == 'dpc':
-            # these used to be a bare assert, and --masks was not checked at all -- a missing
-            # --masks reached subprocess.call as None and raised
-            # "TypeError: expected str, bytes or os.PathLike object, not NoneType",
-            # which names none of the arguments involved.
             missing = [flag for flag, val in (('--kmeans', args.kmeans), ('--dfk', args.dfk))
                        if val is None]
             if missing:
@@ -40,9 +44,13 @@ class eval_vol:
             if args.masks is not None and not os.path.isfile(args.masks):
                 raise SystemExit("--masks {} does not exist".format(args.masks))
             # --masks is optional here; eval_vol rebuilds the body geometry from the checkpoint
-            subprocess.call(['bash', script_path, args.resdir, str(args.N), args.method, str(args.num), str(args.apix), args.masks or '', str(args.kmeans), str(args.dfk), flip])
+            params.extend([args.masks or '', args.kmeans, args.dfk])
         else:
-            subprocess.call(['bash', script_path, args.resdir, str(args.N), args.method, str(args.num), str(args.apix), str(args.num_bodies), flip])
+            params.append(args.num_bodies)
+        if args.flip:
+            params.append('--flip')
+        _run_shell('eval_vol.sh', *params)
+
 
 class analyze:
     @classmethod
@@ -56,19 +64,15 @@ class analyze:
         parser.add_argument('--joint', action='store_true', required=False, help='also write centers_joint.txt: composition centers with the matching conformation latents concatenated (default: %(default)s)')
     @classmethod
     def main(cls, args):
-        script_path = os.path.join(os.path.dirname(__file__), 'analyze.sh')
-        if args.kpc:
-            kpc = '--kpc ' + str(args.kpc)
-        else:
-            kpc = ''
-        if args.joint:
-            joint = '--joint'
-        else:
-            joint = ''
+        options = []
         if args.skip_umap:
-            subprocess.call(['bash', script_path, args.resdir, str(args.N), str(args.numpc), str(args.numk), '--skip-umap', kpc, joint])
-        else:
-            subprocess.call(['bash', script_path, args.resdir, str(args.N), str(args.numpc), str(args.numk), kpc, joint])
+            options.append('--skip-umap')
+        if args.kpc:
+            options.extend(['--kpc', args.kpc])
+        if args.joint:
+            options.append('--joint')
+        _run_shell('analyze.sh', args.resdir, args.N, args.numpc, args.numk, *options)
+
 
 class parse_pose:
     @classmethod
@@ -83,11 +87,10 @@ class parse_pose:
 
     @classmethod
     def main(cls, args):
-        script_path = os.path.join(os.path.dirname(__file__), 'parse_pose.sh')
-        if args.relion31:
-            subprocess.call(['bash', script_path, args.starfile, str(args.D), str(args.apix), args.resdir, str(args.N), str(args.kmeans), '--relion31'])
-        else:
-            subprocess.call(['bash', script_path, args.starfile, str(args.D), str(args.apix), args.resdir, str(args.N), str(args.kmeans),])
+        options = ['--relion31'] if args.relion31 else []
+        _run_shell('parse_pose.sh', args.starfile, args.D, args.apix, args.resdir,
+                   args.N, args.kmeans, *options)
+
 
 class combine_star:
     @classmethod
@@ -99,7 +102,7 @@ class combine_star:
     @classmethod
     def main(cls, args):
         script_path = os.path.join(os.path.dirname(__file__), 'union_star.py')
-        subprocess.call(['python', script_path, args.starfile1, args.starfile2, args.starfileout])
+        _run([sys.executable, script_path, args.starfile1, args.starfile2, args.starfileout])
 
 class convert_warp:
     @classmethod
@@ -112,7 +115,7 @@ class convert_warp:
     @classmethod
     def main(cls, args):
         script_path = os.path.join(os.path.dirname(__file__), 'convert_warp.py')
-        subprocess.call(['python', script_path, args.starfile, str(args.angpix), str(args.kv), str(args.cs)])
+        _run([sys.executable, script_path, args.starfile, str(args.angpix), str(args.kv), str(args.cs)])
 
 class convert_pytom:
     @classmethod
@@ -123,7 +126,7 @@ class convert_pytom:
     @classmethod
     def main(cls, args):
         script_path = os.path.join(os.path.dirname(__file__), 'convert_pytom.py')
-        subprocess.call(['python', script_path, args.starfile, str(args.mic)])
+        _run([sys.executable, script_path, args.starfile, str(args.mic)])
 
 class convert_pytom_to_star:
     @classmethod
@@ -147,7 +150,7 @@ class convert_pytom_to_star:
     @classmethod
     def main(cls, args):
         script_path = os.path.join(os.path.dirname(__file__), 'convert_pytom_to_star.py')
-        cmd = ['python', script_path, '--output', args.output,
+        cmd = [sys.executable, script_path, '--output', args.output,
                '--pattern', args.pattern,
                '--pixel-size', str(args.pixel_size),
                '--bin-size', str(args.bin_size),
@@ -159,7 +162,7 @@ class convert_pytom_to_star:
             cmd.extend(['--input-dir', args.input_dir])
         if args.ctf_template is not None:
             cmd.extend(['--ctf-template', args.ctf_template])
-        subprocess.call(cmd)
+        _run(cmd)
 
 class convert_artiax:
     @classmethod
@@ -180,7 +183,7 @@ class convert_artiax:
     @classmethod
     def main(cls, args):
         script_path = os.path.join(os.path.dirname(__file__), 'convert_artiax.py')
-        cmd = ['python', script_path, args.input, args.mic,
+        cmd = [sys.executable, script_path, args.input, args.mic,
                '--factor', str(args.factor),
                '--micrograph-col', args.micrograph_col]
         if args.deduplicate:
@@ -189,7 +192,7 @@ class convert_artiax:
             cmd.extend(['--data-block', args.data_block])
         if args.output is not None:
             cmd.extend(['--output', args.output])
-        subprocess.call(cmd)
+        _run(cmd)
 
 class convert_star:
     @classmethod
@@ -206,14 +209,14 @@ class convert_star:
     @classmethod
     def main(cls, args):
         script_path = os.path.join(os.path.dirname(__file__), 'convert_star.py')
-        cmd = ['python', script_path, args.starfile, str(args.angpix)]
+        cmd = [sys.executable, script_path, args.starfile, str(args.angpix)]
         if args.rescale_angpix is not None:
             cmd.extend(['--rescale-angpix', str(args.rescale_angpix)])
         if args.subset_label is not None:
             cmd.extend(['--subset-label', str(args.subset_label)])
         if args.remove_symexp:
             cmd.append('--remove-symexp')
-        subprocess.call(cmd)
+        _run(cmd)
 
 class extract_tomo_cubes:
     @classmethod
@@ -252,7 +255,7 @@ class extract_tomo_cubes:
     @classmethod
     def main(cls, args):
         script_path = os.path.join(os.path.dirname(__file__), 'extract_tomo_cubes.py')
-        cmd = ['python', script_path, args.tomo, args.star,
+        cmd = [sys.executable, script_path, args.tomo, args.star,
                '--box-size', str(args.box_size),
                '--coord-scale', str(args.coord_scale),
                '--round-mode', args.round_mode,
@@ -275,7 +278,7 @@ class extract_tomo_cubes:
             cmd.extend(['--out-star', args.out_star])
         if args.write_stack is not None:
             cmd.extend(['--write-stack', args.write_stack])
-        subprocess.call(cmd)
+        _run(cmd)
 
 class create_mask:
     @classmethod
@@ -305,7 +308,7 @@ class create_mask:
     @classmethod
     def main(cls, args):
         script_path = os.path.join(os.path.dirname(__file__), 'create_mask.py')
-        cmd = ['python', script_path, args.input, '-o', args.output,
+        cmd = [sys.executable, script_path, args.input, '-o', args.output,
                '--percentile', str(args.percentile),
                '--open', str(args.open), '--close', str(args.close),
                '--dilate', str(args.dilate), '--erode', str(args.erode),
@@ -325,7 +328,7 @@ class create_mask:
                         str(args.sphere_center[0]),
                         str(args.sphere_center[1]),
                         str(args.sphere_center[2])])
-        subprocess.call(cmd)
+        _run(cmd)
 
 class prepare:
     @classmethod
@@ -337,11 +340,9 @@ class prepare:
 
     @classmethod
     def main(cls, args):
-        script_path = os.path.join(os.path.dirname(__file__), 'prepare.sh')
-        if args.relion31:
-            subprocess.call(['bash', script_path, args.starfile, str(args.D), str(args.apix), '--relion31'])
-        else:
-            subprocess.call(['bash', script_path, args.starfile, str(args.D), str(args.apix),])
+        options = ['--relion31'] if args.relion31 else []
+        _run_shell('prepare.sh', args.starfile, args.D, args.apix, *options)
+
 
 class prepare_multi:
     @classmethod
@@ -360,11 +361,10 @@ class prepare_multi:
 
     @classmethod
     def main(cls, args):
-        script_path = os.path.join(os.path.dirname(__file__), 'prepare_multi.sh')
-        origin_rel = '--origin-rel ' + str(args.origin_rel)
-        # --num-volumes only means anything alongside --volumes
-        volumes = ('--volumes ' + args.volumes + ' --num-volumes ' + str(args.num_volumes)) if args.volumes else ''
+        options = ['--outmasks', args.outmasks, '--origin-rel', args.origin_rel]
+        if args.volumes:
+            options.extend(['--volumes', args.volumes, '--num-volumes', args.num_volumes])
         if args.relion31:
-            subprocess.call(['bash', script_path, args.starfile, str(args.D), str(args.apix), args.masks, str(args.numb), volumes, '--outmasks ' + args.outmasks, '--relion31', origin_rel])
-        else:
-            subprocess.call(['bash', script_path, args.starfile, str(args.D), str(args.apix), args.masks, str(args.numb), volumes, '--outmasks ' + args.outmasks, origin_rel])
+            options.append('--relion31')
+        _run_shell('prepare_multi.sh', args.starfile, args.D, args.apix, args.masks,
+                   args.numb, *options)

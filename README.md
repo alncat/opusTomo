@@ -130,12 +130,18 @@ conda activate opuset
 
 You can then install OPUS-ET by changing to the directory with cloned repository, and execute
 ```
-pip install -e .
+python -m pip install -e .
 ```
 
-OPUS-ET can be kept up to date by 
+For a regular installation, run `python -m pip install .` with Python 3.9 or newer.
+Install the PyTorch build for your CUDA environment first. The distribution is named
+`opusdsd` and provides the `dsd` and `dsdsh` commands. Check the installed OPUS-ET
+version with `dsd --version` or `dsdsh --version`.
+
+After pulling an update, rerun the installation command to refresh dependencies and command entry points.
 ```
 git pull
+python -m pip install -e .
 ```
 
 A quick tutorial on small dataset can be found at https://github.com/alncat/opusTomo/wiki/Convert-M's-2D-particle-image-series-to-subtomograms-for-training-OPUS%E2%80%90ET.
@@ -639,9 +645,9 @@ For interactive particle selection and filtering, OPUS-ET provides a Jupyter not
 - Use `COORD_SCALE_FACTOR_XY` and `COORD_SCALE_FACTOR_Z` to convert STAR-file coordinates into tomogram voxel coordinates before plotting circles.
 - If subtomogram coordinates and tomogram coordinates are not on the same scale, a common choice is `subtomogram angpix / (tomogram angpix)` for the corresponding scale factor.
 
-**Requirements:** The notebook requires `jupyter-notebook`, `anywidget`, `plotly`, and `ipywidgets` for interactive visualizations. Install them via:
+**Requirements:** To install OPUS-ET with the notebook dependencies from the source directory, run
 ```bash
-pip install notebook plotly anywidget ipywidgets
+python -m pip install -e '.[notebook]'
 ```
 
 **Tip:** The interactive filtering notebook is particularly useful for cleaning template matching results, removing outliers, and selecting homogeneous particle subsets for high-resolution refinement.

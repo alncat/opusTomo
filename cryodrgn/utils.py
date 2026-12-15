@@ -572,8 +572,8 @@ def load_pkl(pkl):
         x = pickle.load(f)
     return x
 
-def load_torch_pkl(zfile):
-    load_kwargs = {}
+def load_torch_pkl(zfile, map_location=None):
+    load_kwargs = dict(map_location=map_location)
     if "weights_only" in inspect.signature(torch.load).parameters:
     # PyTorch is new enough to support this arg (e.g. >= 2.x)
         load_kwargs["weights_only"] = False  # or True, if you want safe weights-only loading

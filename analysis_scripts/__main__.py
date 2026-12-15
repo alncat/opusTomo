@@ -1,10 +1,10 @@
-# mypackage/__main__.py
 import argparse
+from cryodrgn import __version__
 from . import wrapper
-#from .module2 import function2
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--version', action='version', version='OPUS-ET ' + __version__)
     subparsers = parser.add_subparsers(dest='command')
 
     # Subparser for command1

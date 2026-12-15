@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import pandas as pd
 import subprocess
+import sys
 
 from scipy.spatial.distance import cdist, pdist
 from sklearn.manifold import TSNE
@@ -499,7 +500,7 @@ def plot_projections(imgs, labels=None):
 
 def gen_volumes(weights, config, zfile, outdir, cuda=None,
                 Apix=None, flip=False, downsample=None):
-    '''Call cryodrgn eval_vol to generate volumes at specified z values
+    '''Call OPUS-ET eval_vol to generate volumes at specified z values
     Input:
         weights (str): Path to model weights .pkl
         config (str): Path to config.pkl
@@ -510,17 +511,19 @@ def gen_volumes(weights, config, zfile, outdir, cuda=None,
         flip (bool): Flag to flip chirality of output volumes
         downsample (int or None): Generate volumes at this box size
     '''
-    cmd = f'cryodrgn eval_vol {weights} --config {config} --zfile {zfile} -o {outdir}'
+    cmd = [sys.executable, '-m', 'cryodrgn.commands.eval_vol', '--load', weights,
+           '--config', config, '--zfile', zfile, '-o', outdir]
     if Apix is not None:
-        cmd += f' --Apix {Apix}'
+        cmd.extend(['--Apix', str(Apix)])
     if flip:
-        cmd += f' --flip'
+        cmd.append('--flip')
     if downsample is not None:
-        cmd += f' -d {downsample}'
+        cmd.extend(['-d', str(downsample)])
+    env = os.environ.copy()
     if cuda is not None:
-        cmd = f'CUDA_VISIBLE_DEVICES={cuda} {cmd}'
+        env['CUDA_VISIBLE_DEVICES'] = str(cuda)
     log(f'Running command:\n{cmd}')
-    return subprocess.check_call(cmd, shell=True)
+    return subprocess.check_call(cmd, env=env)
 
 def load_dataframe(z=None, pc=None, euler=None, trans=None, labels=None, tsne=None, umap=None, **kwargs):
     '''Load results into a pandas dataframe for downstream analysis'''
