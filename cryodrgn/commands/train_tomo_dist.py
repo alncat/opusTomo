@@ -24,6 +24,7 @@ from cryodrgn import fft
 from cryodrgn import lie_tools
 from cryodrgn import dataset
 from cryodrgn import ctf
+from cryodrgn.training_resume import restore_training_optimizers
 from cryodrgn.grad_clip import OnlineGradClip, add_online_grad_clip_args
 
 from cryodrgn.pose import PoseTracker
@@ -61,7 +62,9 @@ def add_args(parser):
     parser.add_argument('--angpix', type=float, help='angstrom per pixel')
     parser.add_argument('--group', metavar='pkl', type=os.path.abspath, help='group assignments (.pkl)')
     parser.add_argument('--group-stat', metavar='pkl', type=os.path.abspath, help='group statistics (.pkl)')
-    parser.add_argument('--load', metavar='WEIGHTS.PKL', help='Initialize training from a checkpoint')
+    parser.add_argument('--load', metavar='WEIGHTS.PKL', help='Resume training from an epoch checkpoint')
+    parser.add_argument('--reset-optimizer', action='store_true',
+                        help='With --load, restart optimizers and the LR schedule using CLI settings.')
     parser.add_argument('--latents', type=os.path.abspath, help='Image latent encodings (.pkl)')
     parser.add_argument('--split', metavar='pkl', type=os.path.abspath, required=True,
                         help='Filename for storing the train-validation split, created if it does not exist')
@@ -605,7 +608,7 @@ def eval_z(model, lattice, data, batch_size, device, trans=None, use_tilt=False,
     return z_mu_all, z_logvar_all
 
 def save_checkpoint(model, optim, posetracker, pose_optimizer, epoch,
-                    z_mu, z_logvar, out_weights, out_z, vanilla=False, pose_encoder=None, out_pose="", grad_clipper=None):
+                    z_mu, z_logvar, out_weights, out_z, vanilla=False, pose_encoder=None, out_pose="", grad_clipper=None, lr_scheduler=None):
     '''Save model weights, latent encoding z, and decoder volumes'''
     # save model weights
     torch.save({
@@ -617,6 +620,7 @@ def save_checkpoint(model, optim, posetracker, pose_optimizer, epoch,
         'encoder_state_dict':_unparallelize(model.encoder).state_dict(),
         'decoder_state_dict':_unparallelize(model.decoder).state_dict(),
         'optimizer_state_dict':optim.state_dict(),
+        'lr_scheduler_state_dict': lr_scheduler.state_dict() if lr_scheduler is not None else None,
         'pose_state_dict':posetracker.state_dict(),
         'pose_optimizer_state_dict':pose_optimizer.state_dict() if pose_optimizer is not None else None,
         }, out_weights)
@@ -974,13 +978,14 @@ def main(args):
 
         posetracker.load_state_dict(pretrained_pose_dict)
 
-        #pose_optimizer.load_state_dict(checkpoint['pose_optimizer_state_dict'])
-        #model.load_state_dict(checkpoint['model_state_dict'])
-        #optim.load_state_dict(checkpoint['optimizer_state_dict'])
+        if not args.reset_optimizer:
+            restore_training_optimizers(checkpoint, optim, lr_scheduler, pose_optimizer)
         start_epoch = checkpoint['epoch']+1
         model.train()
     else:
         start_epoch = 0
+
+    del checkpoint
 
     # create classwise sampler
     if not os.path.exists(args.split):
@@ -1219,6 +1224,8 @@ def main(args):
                                                          loss_statistics[0].item()/(Nimg_test+1),
                                                          loss_statistics[1].item()/(Nimg_test+1), loss_statistics[2].item()/(Nimg_test+1), dt.now()-t2))
 
+        # Store the optimizer and scheduler at the start of the next epoch.
+        lr_scheduler.step()
         if args.checkpoint and epoch % args.checkpoint == 0 and rank == 0:
             out_weights = '{}/weights.{}.pkl'.format(args.outdir,epoch)
             out_z = '{}/z.{}.pkl'.format(args.outdir, epoch)
@@ -1230,13 +1237,11 @@ def main(args):
 
                 save_checkpoint(model, optim, posetracker, pose_optimizer,
                                 epoch, z_mu, z_logvar, out_weights, out_z, vanilla=vanilla, out_pose=out_pose,
-                                grad_clipper=grad_clipper)
+                                grad_clipper=grad_clipper, lr_scheduler=lr_scheduler)
             if args.do_pose_sgd and epoch >= args.pretrain:
                 out_pose = '{}/pose.{}.pkl'.format(args.outdir, epoch)
                 posetracker.save(out_pose)
-        #update learning rate
         dist.barrier()
-        lr_scheduler.step()
     # save model weights, latent encoding, and evaluate the model on 3D lattice
     #out_weights = '{}/weights.pkl'.format(args.outdir)
     #out_z = '{}/z.pkl'.format(args.outdir)

@@ -405,7 +405,8 @@ horovodrun -np 4 dsd train_tomo_hvd /work/ribo.star --poses ./ribo_pose_euler.pk
 
 | argument |  explanation |
 | --- | --- |
-| --load | the weight checkpoint from the restarting epoch |
+| --load | Resume at the next epoch with the saved AdamW moments, step count, learning rate schedule, and pose optimizer when enabled. The checkpoint optimizer settings take precedence over CLI values such as `--lr`. Older tomo checkpoints automatically apply the pending epoch-end learning rate decay. |
+| --reset-optimizer | With `--load`, start fresh optimizers and a fresh learning rate schedule using the CLI settings. The online gradient clipping history is controlled separately by `--no-online-grad-clip`. |
 | --latents | the latent encodings from the restarting epoch |
 
 both are in the output directory

@@ -22,6 +22,7 @@ from cryodrgn import fft
 from cryodrgn import lie_tools
 from cryodrgn import dataset
 from cryodrgn import ctf
+from cryodrgn.training_resume import restore_training_optimizers
 from cryodrgn.grad_clip import OnlineGradClip, add_online_grad_clip_args
 
 from cryodrgn.pose import PoseTracker
@@ -66,7 +67,9 @@ def add_args(parser):
     parser.add_argument('--angpix', type=float, help='angstrom per pixel')
     parser.add_argument('--group', metavar='pkl', type=os.path.abspath, help='group assignments (.pkl)')
     parser.add_argument('--group-stat', metavar='pkl', type=os.path.abspath, help='group statistics (.pkl)')
-    parser.add_argument('--load', metavar='WEIGHTS.PKL', help='Initialize training from a checkpoint')
+    parser.add_argument('--load', metavar='WEIGHTS.PKL', help='Resume training from an epoch checkpoint')
+    parser.add_argument('--reset-optimizer', action='store_true',
+                        help='With --load, restart optimizers and the LR schedule using CLI settings.')
     parser.add_argument('--latents', type=os.path.abspath, help='Image latent encodings (.pkl)')
     parser.add_argument('--split', metavar='pkl', help='Initialize training from a split checkpoint')
     parser.add_argument('--valfrac', type=float, default=0.2, help='the fraction of images held for validation')
@@ -649,7 +652,7 @@ def eval_z(model, lattice, data, batch_size, device, trans=None, use_tilt=False,
     return z_mu_all, z_logvar_all
 
 def save_checkpoint(model, optim, posetracker, pose_optimizer, epoch,
-                    z_mu, z_logvar, out_weights, out_z, vanilla=False, pose_encoder=None, out_pose="", grad_clipper=None):
+                    z_mu, z_logvar, out_weights, out_z, vanilla=False, pose_encoder=None, out_pose="", grad_clipper=None, lr_scheduler=None):
     '''Save model weights, latent encoding z, and decoder volumes'''
     # save model weights
     torch.save({
@@ -661,6 +664,7 @@ def save_checkpoint(model, optim, posetracker, pose_optimizer, epoch,
         'encoder_state_dict':_unparallelize(model.encoder).state_dict(),
         'decoder_state_dict':_unparallelize(model.decoder).state_dict(),
         'optimizer_state_dict':optim.state_dict(),
+        'lr_scheduler_state_dict': lr_scheduler.state_dict() if lr_scheduler is not None else None,
         'pose_state_dict':posetracker.state_dict(),
         'pose_optimizer_state_dict':pose_optimizer.state_dict() if pose_optimizer is not None else None,
         }, out_weights)
@@ -884,18 +888,13 @@ def main(args):
     else:
         raise RuntimeError("Invalid argument for encoder mask radius {}".format(args.enc_mask))
     activation={"relu": nn.ReLU, "leaky_relu": nn.LeakyReLU}[args.activation]
-    checkpoint = torch.load(args.load, map_location='cpu') if args.load and hvd.rank() == 0 else None
+    checkpoint = torch.load(args.load, map_location='cpu') if args.load else None
     clip_state = checkpoint.get('online_grad_clip') if checkpoint is not None else None
-    if args.load:
-        clip_state = hvd.broadcast_object(clip_state, root_rank=0)
     grad_clipper = OnlineGradClip.restore(args.online_grad_clip, clip_state, args.grad_clip_quantile)
     args.online_grad_clip = grad_clipper is not None
     args.grad_clip_quantile = grad_clipper.quantile if grad_clipper is not None else None
     args.max_logstd = resolve_max_logstd(args.max_logstd, checkpoint)
     args.image_center = resolve_image_center(args.image_center, checkpoint)
-    if args.load:
-        args.max_logstd = hvd.broadcast_object(args.max_logstd, root_rank=0)
-        args.image_center = hvd.broadcast_object(args.image_center, root_rank=0)
     model = HetOnlyVAE(lattice, args.qlayers, args.qdim, args.players, args.pdim,
                 in_dim, args.zdim, encode_mode=args.encode_mode, enc_mask=enc_mask,
                 enc_type=args.pe_type, enc_dim=args.pe_dim, domain=args.domain,
@@ -975,23 +974,11 @@ def main(args):
             log('Warning: Masked input image dimension is not a mutiple of 8 -- AMP training speedup is not optimized')
         model, optim = amp.initialize(model, optim, opt_level='O1')
 
-    # Validate on rank 0 and tell every rank before they reach the parameter broadcast.
+    # All ranks restore from the same file, including sparse pose optimizer state.
     if args.load:
-        radius_mismatch = torch.tensor([0])
         if hvd.rank() == 0:
-            try:
-                validate_blend_radius_on_resume(model.decoder, checkpoint['decoder_state_dict'])
-            except ValueError:
-                radius_mismatch[0] = 1
-        radius_mismatch = hvd.broadcast(radius_mismatch, root_rank=0)
-        if radius_mismatch.item():
-            raise ValueError("Checkpoint motion blending radius differs from this run. "
-                             "Resume with the original --blend-radius and --masks settings.")
-
-    # restart from checkpoint
-    if args.load and hvd.rank() == 0:
-        flog('Loading checkpoint from {}'.format(args.load))
-        print(checkpoint.keys())
+            flog('Loading checkpoint from {}'.format(args.load))
+        validate_blend_radius_on_resume(model.decoder, checkpoint['decoder_state_dict'])
         #pretrained_dict = checkpoint['model_state_dict']
         #model_dict = model.state_dict()
         ##print(pretrained_dict, model_dict)
@@ -1027,18 +1014,17 @@ def main(args):
 
         posetracker.load_state_dict(pretrained_pose_dict)
 
-        #pose_optimizer.load_state_dict(checkpoint['pose_optimizer_state_dict'])
-        #model.load_state_dict(checkpoint['model_state_dict'])
-        #optim.load_state_dict(checkpoint['optimizer_state_dict'])
-        start_epoch = checkpoint['epoch']+1 #checkpoint['epoch']+1
-        start_epoch = torch.tensor([start_epoch])
+        if not args.reset_optimizer:
+            restore_training_optimizers(checkpoint, optim, lr_scheduler, pose_optimizer)
+        start_epoch = checkpoint['epoch'] + 1
         model.train()
     else:
-        start_epoch = torch.tensor([0])
-    start_epoch = hvd.broadcast(start_epoch, root_rank=0)
-    start_epoch = start_epoch.item()
+        start_epoch = 0
     hvd.broadcast_parameters(model.state_dict(), root_rank=0)
-    hvd.broadcast_optimizer_state(optim, root_rank=0)
+    if not args.load or args.reset_optimizer:
+        hvd.broadcast_optimizer_state(optim, root_rank=0)
+
+    del checkpoint
 
     # parallelize
     if args.multigpu and torch.cuda.device_count() > 1:
@@ -1309,6 +1295,8 @@ def main(args):
 
         hvd.barrier()
 
+        # Store the optimizer and scheduler at the start of the next epoch.
+        lr_scheduler.step()
         if args.checkpoint and epoch % args.checkpoint == 0 and hvd.rank() == 0:
             out_weights = '{}/weights.{}.pkl'.format(args.outdir,epoch)
             out_z = '{}/z.{}.pkl'.format(args.outdir, epoch)
@@ -1320,12 +1308,10 @@ def main(args):
 
                 save_checkpoint(model, optim, posetracker, pose_optimizer,
                                 epoch, z_mu, z_logvar, out_weights, out_z, vanilla=vanilla, out_pose=out_pose,
-                                grad_clipper=grad_clipper)
+                                grad_clipper=grad_clipper, lr_scheduler=lr_scheduler)
             if args.do_pose_sgd and epoch >= args.pretrain:
                 out_pose = '{}/pose.{}.pkl'.format(args.outdir, epoch)
                 posetracker.save(out_pose)
-        #update learning rate
-        lr_scheduler.step()
     # save model weights, latent encoding, and evaluate the model on 3D lattice
     #out_weights = '{}/weights.pkl'.format(args.outdir)
     #out_z = '{}/z.pkl'.format(args.outdir)
@@ -1342,7 +1328,10 @@ def main(args):
     #    out_pose = '{}/pose.pkl'.format(args.outdir)
     #    posetracker.save(out_pose)
     td = dt.now()-t1
-    flog('Finsihed in {} ({} per epoch)'.format(td, td/(num_epochs-start_epoch)))
+    if num_epochs > start_epoch:
+        flog('Finished in {} ({} per epoch)'.format(td, td/(num_epochs-start_epoch)))
+    else:
+        flog(f'No epochs to run (start epoch {start_epoch}, requested {num_epochs})')
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
