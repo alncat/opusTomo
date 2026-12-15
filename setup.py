@@ -24,20 +24,10 @@ with open('README.md') as inp:
     long_description = inp.read()
 
 
-PACKAGES = ['cryodrgn',
-            'cryodrgn.commands',
-            'cryodrgn.templates',
-            'analysis_scripts',
-            'testing',
-            'testing.data',
-            'utils']
+PACKAGES = ['cryodrgn', 'cryodrgn.commands', 'analysis_scripts']
 PACKAGE_DATA = {
-    'testing': ['data/*.cs',
-                'data/*.pkl',
-                'data/*.star',
-                'data/*.mrcs',
-                'data/*.txt'],
-    'opusdsd': ['analysis_scripts/*']
+    'cryodrgn': ['*.json', 'templates/*.ipynb'],
+    'analysis_scripts': ['*.sh'],
 }
 
 PACKAGE_DIR = {}
