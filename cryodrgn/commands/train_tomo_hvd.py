@@ -4,6 +4,7 @@ Train a VAE for heterogeneous reconstruction with known pose
 import numpy as np
 import matplotlib.pyplot as plt
 import sys, os
+import uuid
 import argparse
 import pickle
 from datetime import datetime as dt
@@ -129,12 +130,7 @@ def add_args(parser):
     group.add_argument('--readctf', default=False, action='store_true', help='Reading ctfs from warp')
     group.add_argument('--tilt-step', type=float, default=2, help='the interval between successive tilts (default: %(default)s)')
     group.add_argument('--tilt-range', type=float, default=50, help='the range of tilt angles (default: %(default)s)')
-    group.add_argument('--ctf-cache', type=str, default=None,
-                       help="Path for the binary cache of the parsed Warp CTF parameters, or 'none' to parse "
-                            "the CSVs on every start. Default: a sidecar next to the input STAR tagged with the "
-                            "tilt settings, which needs a writable STAR directory (default: %(default)s)")
-    group.add_argument('--ctf-cache-workers', type=int, default=16,
-                       help='Threads used only while the Warp CTF cache is first built (default: %(default)s)')
+    dataset.add_warp_ctf_cache_args(group)
     group.add_argument('--ctfalpha', type=float, default=0.5, help='the degree of ctf correction to experimental subtomogram (default: %(default)s)')
     group.add_argument('--ctfbeta', type=float, default=0.5, help='the degree of ctf correction to reconstruction of decoder (default: %(default)s)')
     group.add_argument('--normalizectf', action='store_true', help='normalize ctf using backprojected grid weights (default: %(default)s)')
@@ -800,17 +796,26 @@ def main(args):
     args.use_real = args.encode_mode == 'conv'
     args.real_data = args.pe_type == 'vanilla'
 
+    hvd.init()
+    log("hvd rank: {}".format(hvd.local_rank()))
+    torch.cuda.set_device(hvd.local_rank())
+
     if args.lazy_single and not args.warp:
         data = dataset.LazyTomoMRCData(args.particles, norm=args.norm,
                                    real_data=args.real_data, invert_data=args.invert_data,
                                    ind=ind, keepreal=args.use_real, window=False,
                                    datadir=args.datadir, relion31=args.relion31, window_r=args.window_r, downfrac=args.downfrac)
     elif args.lazy_single and args.warp:
+        rebuild_id = None
+        if args.rebuild_ctf_cache:
+            request = uuid.uuid4().hex if hvd.rank() == 0 else None
+            rebuild_id = hvd.broadcast_object(request, root_rank=0)
         data = dataset.LazyTomoWARPMRCData(args.particles, norm=args.norm,
                                    real_data=args.real_data, invert_data=args.invert_data,
                                    ind=ind, keepreal=args.use_real, window=False,
                                    datadir=args.datadir, relion31=args.relion31, window_r=args.window_r, downfrac=args.downfrac,
                                    ctf_cache=args.ctf_cache, ctf_cache_workers=args.ctf_cache_workers,
+                                   ctf_cache_rebuild_id=rebuild_id,
                                    tilt_step=args.tilt_step, tilt_range=args.tilt_range)
     else:
         raise NotImplementedError("Use --lazy-single for on-the-fly image loading")
@@ -828,9 +833,6 @@ def main(args):
             num_gpus = torch.cuda.device_count()
         #args.batch_size *= num_gpus
 
-    hvd.init()
-    log("hvd rank: {}".format(hvd.local_rank()))
-    torch.cuda.set_device(hvd.local_rank())
     # load poses
     #if args.do_pose_sgd: assert args.domain == 'hartley', "Need to use --domain hartley if doing pose SGD"
     do_pose_sgd = args.do_pose_sgd

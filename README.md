@@ -358,7 +358,7 @@ Left alone, three files appear next to the input starfile, named with a hash of 
 
 ```
 ribo.star.warp_ctf_<tag>.npy       the parsed parameters
-ribo.star.warp_ctf_<tag>.npy.json  shape, dtype and the key the cache was built for
+ribo.star.warp_ctf_<tag>.npy.json  source STAR, data directory, cache key, shape and dtype
 ribo.star.warp_ctf_<tag>.npy.lock  an empty file used to serialize the first build
 ```
 
@@ -370,17 +370,19 @@ old parser.
 | argument | explanation |
 | --- | --- |
 | --ctf-cache | where to keep the cache. Omit it for the sidecar above; give a path to put the cache elsewhere; give ```none``` to parse the CSVs on every start and write nothing |
-| --ctf-cache-workers | threads used only while the cache is first built, default is 16. Lower it if the filesystem is under load |
+| --ctf-cache-workers | threads used to build the cache, default is 16. Lower it if the filesystem is under load |
+| --rebuild-ctf-cache | re-read the CSVs and replace the selected cache once per launch, shared across ranks. Incompatible with `--ctf-cache none` |
 
-The default needs a writable starfile directory. A read-only one fails with
-```RuntimeError: [Errno 13] Permission denied: '....npy.lock'```, which either
-```--ctf-cache none``` or ```--ctf-cache /some/writable/path.npy``` avoids.
+Building the default cache needs a writable STAR directory. For a read-only directory, use
+`--ctf-cache /some/writable/path.npy` or `--ctf-cache none`.
 
-The cache is keyed on the list of CSV paths together with ```--tilt-step```, ```--tilt-range```
-and ```--tilt-limit```. A different starfile or a damaged sidecar is rebuilt automatically, and
-different tilt settings write a separate file rather than replacing the first. ***The key does
-not cover the contents of the CSV files***: after re-running the CTF estimation in WARP over the
-same paths, delete ```<starfile>.warp_ctf_*.npy*``` so the parameters are read again.
+Before reusing a cache, OPUS-ET checks the absolute STAR path, the effective data directory,
+the absolute CSV paths in STAR row order and the tilt settings (`--tilt-step`, `--tilt-range`
+and `--tilt-limit`). A mismatch or missing source metadata triggers an automatic rebuild.
+Older caches rebuild once. The default filename keeps separate caches for different tilt settings.
+
+Cache hits skip per-CSV file checks to keep startup fast. **If you overwrite CSVs in place**,
+add `--rebuild-ctf-cache` to the next run for each affected cache. Omit it on later runs.
 
 Using the plot mode will ouput the following images in the directory where you issued the training command, the fllowing images are for ATP synthase dimer:
 

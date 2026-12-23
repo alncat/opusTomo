@@ -81,9 +81,21 @@ def load_subtomos(mrcs_txt_star, lazy=False, datadir=None, relion31=False):
 # cannot be created.
 NO_CTF_CACHE = 'none'
 
+
+def add_warp_ctf_cache_args(group):
+    group.add_argument('--ctf-cache', type=str, default=None,
+                       help="Path for the binary Warp CTF cache, or 'none' to parse the CSVs on every start. "
+                            "By default the cache is stored next to the input STAR and tagged with the tilt settings.")
+    group.add_argument('--ctf-cache-workers', type=int, default=16,
+                       help='Threads used to build the Warp CTF cache (default: %(default)s)')
+    group.add_argument('--rebuild-ctf-cache', action='store_true',
+                       help='Rebuild the Warp CTF cache once for this run after editing CSVs in place.')
+
+
 def load_warp_subtomos(
     mrcs_txt_star, lazy=False, datadir=None, relion31=False, tilt_step=2,
     tilt_range=50, tilt_limit=None, ctf_cache=None, ctf_cache_workers=16,
+    ctf_cache_rebuild_id=None,
 ):
     '''
     Load particle stack from either a .mrcs file, a .star file, a .txt file containing paths to .mrcs files, or a cryosparc particles.cs file
@@ -96,29 +108,26 @@ def load_warp_subtomos(
     '''
     if mrcs_txt_star.endswith('.star'):
         if isinstance(ctf_cache, str) and ctf_cache.lower() == NO_CTF_CACHE:
+            if ctf_cache_rebuild_id is not None:
+                raise ValueError('--rebuild-ctf-cache cannot be combined with --ctf-cache none')
             ctf_cache = None
         elif ctf_cache is None:
             ctf_cache = starfile._default_warp_ctf_cache_path(
                 mrcs_txt_star, tilt_step, tilt_range, tilt_limit
             )
-        # not exactly sure what the default behavior should be for the data paths if parsing a starfile
+        star = starfile.Starfile.load(mrcs_txt_star, relion31=relion31)
         try:
-            star = starfile.Starfile.load(mrcs_txt_star, relion31=relion31)
-            particles = star.get_subtomos(datadir=datadir, lazy=lazy,)# key='_rlnCtfImage')
-            warp_ctfs, ctf_files, ctf_params = star.get_warp3dctfs(
-                datadir=datadir, lazy=lazy, tilt_step=tilt_step, tilt_range=tilt_range,
-                tilt_limit=tilt_limit, cache_path=ctf_cache, cache_workers=ctf_cache_workers
-            )
-        except Exception as e:
-            if datadir is None:
-                datadir = os.path.dirname(mrcs_txt_star) # assume .mrcs files are in the same director as the starfile
-                particles = starfile.Starfile.load(mrcs_txt_star, relion31=relion31).get_particles(datadir=datadir, lazy=lazy)
-                ctfs, ctfs_files, ctf_params = star.get_warp3dctfs(
-                    datadir=datadir, lazy=lazy, tilt_step=tilt_step, tilt_range=tilt_range,
-                    tilt_limit=tilt_limit, cache_path=ctf_cache,
-                    cache_workers=ctf_cache_workers
-                )
-            else: raise RuntimeError(e)
+            particles = star.get_subtomos(datadir=datadir, lazy=lazy)
+        except (AssertionError, FileNotFoundError):
+            if datadir is not None:
+                raise
+            datadir = os.path.dirname(os.path.abspath(mrcs_txt_star))
+            particles = star.get_subtomos(datadir=datadir, lazy=lazy)
+        warp_ctfs, ctf_files, ctf_params = star.get_warp3dctfs(
+            datadir=datadir, lazy=lazy, tilt_step=tilt_step, tilt_range=tilt_range,
+            tilt_limit=tilt_limit, cache_path=ctf_cache, cache_workers=ctf_cache_workers,
+            cache_rebuild_id=ctf_cache_rebuild_id,
+        )
     else:
         raise NotImplementedError
     return particles, ctf_params, ctf_files, warp_ctfs
@@ -428,7 +437,7 @@ class LazyTomoWARPMRCData(data.Dataset):
     def __init__(self, mrcfile, norm=None, real_data=True, keepreal=False, invert_data=False, ind=None,
                  window=True, datadir=None, relion31=False, window_r=0.85, in_mem=False, downfrac=0.75,
                  tilt_step=2, tilt_range=50, tilt_limit=None, read_ctf=False, use_float16=False, rank=0,
-                 ctf_cache=None, ctf_cache_workers=16):
+                 ctf_cache=None, ctf_cache_workers=16, ctf_cache_rebuild_id=None):
         #assert not keepreal, 'Not implemented error'
         assert mrcfile.endswith('.star')
         log(f"the maximum tilt_range of loading tilt series is {tilt_range}, \
@@ -436,7 +445,8 @@ class LazyTomoWARPMRCData(data.Dataset):
             the tilt_limit of loaded tilt series is {tilt_limit}\n")
         particles, ctfs, ctf_files, warp_ctfs = load_warp_subtomos(mrcfile, True, datadir=datadir, relion31=relion31,
                                                         tilt_step=tilt_step, tilt_range=tilt_range, tilt_limit=tilt_limit,
-                                                        ctf_cache=ctf_cache, ctf_cache_workers=ctf_cache_workers)
+                                                        ctf_cache=ctf_cache, ctf_cache_workers=ctf_cache_workers,
+                                                        ctf_cache_rebuild_id=ctf_cache_rebuild_id)
         self.tilt_step = tilt_step
         self.tilt_range = tilt_range
         assert len(particles) == len(ctf_files)

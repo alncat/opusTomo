@@ -46,29 +46,29 @@ def _default_warp_ctf_cache_path(star_path, tilt_step, tilt_range, tilt_limit):
     return Path(f'{star_path}.warp_ctf_{tag}.npy')
 
 
-def _load_warp_ctf_cache(cache_path, cache_key):
+def _load_warp_ctf_cache(cache_path, expected):
     metadata_path = Path(f'{cache_path}.json')
     if not cache_path.exists() or not metadata_path.exists():
         return None
     try:
-        metadata = json.loads(metadata_path.read_text())
-        if (
-            metadata.get('version') != _WARP_CTF_CACHE_VERSION
-            or metadata.get('key') != cache_key
-        ):
-            return None
-        cached = np.load(cache_path, mmap_mode='c')
-        if list(cached.shape) != metadata.get('shape') or str(cached.dtype) != metadata.get('dtype'):
-            return None
+        with metadata_path.open() as f:
+            metadata = json.load(f)
+            if not isinstance(metadata, dict) or not expected.items() <= metadata.items():
+                return None
+            cached = np.load(cache_path, mmap_mode='c')
+            if list(cached.shape) != metadata.get('shape') or str(cached.dtype) != metadata.get('dtype'):
+                return None
+            # A concurrent rebuild may have replaced the array since we read the JSON.
+            if not os.path.samestat(os.fstat(f.fileno()), metadata_path.stat()):
+                return None
         return cached
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError, EOFError):
         return None
 
 
-def _write_warp_ctf_cache_metadata(cache_path, cache_key, array):
+def _write_warp_ctf_cache_metadata(cache_path, source, array):
     metadata = {
-        'version': _WARP_CTF_CACHE_VERSION,
-        'key': cache_key,
+        **source,
         'shape': list(array.shape),
         'dtype': str(array.dtype),
     }
@@ -174,7 +174,7 @@ def _iter_warp_ctfs(csvs, tilt_step, tilt_range, tilt_limit, workers):
 
 
 def _build_warp_ctf_cache(
-    cache_path, cache_key, csvs, tilt_step, tilt_range, tilt_limit, workers
+    cache_path, source, csvs, tilt_step, tilt_range, tilt_limit, workers
 ):
     started = dt.now()
     print(
@@ -197,9 +197,11 @@ def _build_warp_ctf_cache(
             output[i] = ctf_params
         output.flush()
         del output
+        # Never publish a new array under the previous source's metadata.
+        Path(f'{cache_path}.json').unlink(missing_ok=True)
         os.replace(temporary_path, cache_path)
         cached = np.load(cache_path, mmap_mode='c')
-        _write_warp_ctf_cache_metadata(cache_path, cache_key, cached)
+        _write_warp_ctf_cache_metadata(cache_path, source, cached)
         print(f'Finished Warp CTF cache in {dt.now() - started}: {cache_path}', flush=True)
         return cached
     finally:
@@ -209,12 +211,13 @@ def _build_warp_ctf_cache(
 
 class Starfile():
 
-    def __init__(self, headers, df, multibodies=None, multibody_headers=None):
+    def __init__(self, headers, df, multibodies=None, multibody_headers=None, source_path=None):
         assert headers == list(df.columns), f'{headers} != {df.columns}'
         self.headers = headers
         self.df = df
         self.multibodies = multibodies
         self.multibody_headers = multibody_headers
+        self.source_path = os.path.realpath(source_path) if source_path is not None else None
 
     def __len__(self):
         return len(self.df)
@@ -278,7 +281,8 @@ class Starfile():
             print(header)
             multibodies.append(df_tmp)
             multibody_headers.append(header)
-        return self(headers, df, multibodies=multibodies, multibody_headers=multibody_headers)
+        return self(headers, df, multibodies=multibodies, multibody_headers=multibody_headers,
+                    source_path=starfile)
 
     @classmethod
     def load(self, starfile, relion31=False):
@@ -319,7 +323,7 @@ class Starfile():
         assert words.shape[1] == len(headers), f"Error in parsing. Number of columns {words.shape[1]} != number of headers {len(headers)}"
         data = {h:words[:,i] for i,h in enumerate(headers)}
         df = pd.DataFrame(data=data)
-        return self(headers, df)
+        return self(headers, df, source_path=starfile)
 
     def write(self, outstar):
         f = open(outstar,'w')
@@ -612,44 +616,48 @@ class Starfile():
         return dataset
 
     def get_warp3dctfs(self, datadir=None, lazy=True, tilt_step=2, tilt_range=50, tilt_limit=None,
-                       cache_path=None, cache_workers=16):
+                       cache_path=None, cache_workers=16, cache_rebuild_id=None):
         '''
         Return ctfs of particles of the starfile
 
         Input:
-            datadir (str): Overwrite base directories of particle .mrcs
-                Tries both substituting the base path and prepending to the path
-            If lazy=True, returns list of LazyImage instances, else np.array
+            datadir (str): Optional prefix for the CTF paths in the STAR.
             cache_path: Optional binary sidecar. A validated cache is memory-mapped;
                 otherwise one process builds it while concurrent processes wait.
             cache_workers: Number of bounded threads used only for the first build.
+            cache_rebuild_id: Unique ID shared by ranks requesting a fresh cache.
         '''
         particles = self.df['_rlnCtfImage']
 
-        # format is index@path_to_mrc
-        #particles = [x for x in particles]
-        mrc_files = [Path(x) for x in particles]
-        csvs = [x.with_suffix('.csv') for x in mrc_files]
-
-        #print(mrc_files)
+        # Resolve the common root once. Avoid filesystem lookups for every CSV on a hit.
+        base = os.path.realpath(datadir if datadir is not None else os.curdir)
         if datadir is not None:
-            #mrcs = prefix_paths(mrcs, datadir)
-            mrc_files = ['{}/{}'.format(datadir, x) for x in mrc_files]
-            csvs = ['{}/{}'.format(datadir, x) for x in csvs]
+            # As in prefix_paths, a leading slash must not discard an explicit prefix.
+            mrc_files = [os.path.join(base, x.lstrip(os.sep)) for x in particles]
+            csvs = [str(Path(x).with_suffix('.csv')) for x in mrc_files]
+        else:
+            mrc_files = [Path(x) for x in particles]
+            csvs = [os.path.join(base, x.with_suffix('.csv')) for x in mrc_files]
         if cache_path is not None:
             cache_path = Path(cache_path)
-            cache_key = _warp_ctf_cache_key(csvs, tilt_step, tilt_range, tilt_limit)
-            cached = _load_warp_ctf_cache(cache_path, cache_key)
+            source = {
+                'version': _WARP_CTF_CACHE_VERSION,
+                'star_path': self.source_path,
+                'datadir': base,
+                'key': _warp_ctf_cache_key(csvs, tilt_step, tilt_range, tilt_limit),
+            }
+            if cache_rebuild_id is not None:
+                source['rebuild_id'] = cache_rebuild_id
+            cached = _load_warp_ctf_cache(cache_path, source)
             if cached is not None:
                 return None, mrc_files, cached
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
             with _warp_ctf_cache_lock(cache_path):
                 # Another distributed rank may have completed the cache while this one waited.
-                cached = _load_warp_ctf_cache(cache_path, cache_key)
+                cached = _load_warp_ctf_cache(cache_path, source)
                 if cached is None:
                     cached = _build_warp_ctf_cache(
                         cache_path,
-                        cache_key,
+                        source,
                         csvs,
                         tilt_step,
                         tilt_range,
