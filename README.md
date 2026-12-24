@@ -442,7 +442,7 @@ dsdsh analyze /work/ribo 16 12 20
 
 - $1 is the output directory used in training, which stores ```weights.*.pkl, z.*.pkl, config.pkl```
 - $2 is the epoch number you would like to analyze,
-- $3 is the number of PCs you would like to sample for traversal
+- $3 is the number of PCs to traverse. Each latent space caps this count at its own dimension, including when using `--kpc`.
 - $4 is the number of clusters for kmeans clustering.
 
 The analysis result will be stored in ```/work/ribo/analyze.16``` and ```/work/ribo/defanalyze.16```, i.e., the output directory plus the epoch number you analyzed, using the above command, and ```defanalyze``` stands for the anlysis result for dynamics latent space. You can find the UMAP with the labeled kmeans centers in /work/ribo/analyze.16/kmeans16/umap.png and the umap with particles colored by their projection parameter in /work/ribo/analyze.16/umap.png .

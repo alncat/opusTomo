@@ -46,7 +46,7 @@ def add_args(parser):
     group.add_argument('--Apix', type=float, default=1, help='Pixel size to add to .mrc header (default: %(default)s A/pix)')
     group.add_argument('--flip', action='store_true', help='Flip handedness of output volume')
     group.add_argument('-d','--downsample', type=int, help='Downsample volumes to this box size (pixels)')
-    group.add_argument('--pc', type=int, default=2, help='Number of principal component traversals to generate (default: %(default)s)')
+    group.add_argument('--pc', type=int, default=2, help='Number of PC traversals, capped at the dimension of each latent space (default: %(default)s)')
     group.add_argument('--ksample', type=int, default=20, help='Number of kmeans samples to generate (default: %(default)s)')
     group.add_argument('--kpc', type=str, default=None, help='Re-cluster a subset of an existing KMeans run, as K:classes (e.g. 20:2-5,8): K is the cluster count of the previous analyze, classes selects clusters (x-y is an inclusive range) (default: %(default)s)')
     group.add_argument('--joint', action='store_true', help='Also write centers_joint.txt: composition centers with the matching conformation (multi_mu) latents concatenated (needs a multi-body result)')
@@ -167,6 +167,7 @@ def analyze_zN(z, outdir, vg, pose_tilt, skip_umap=False, num_pcs=2, num_ksample
     plot_cluster_sizes(kmeans_labels, K, f'{outdir}/kmeans{K}/cluster_sizes.png')
 
     # UMAP -- slow step
+    umap_emb = None
     if zdim > 2:
         log('Running UMAP...')
         umap_file = f'{outdir}/umap.pkl'
@@ -434,6 +435,10 @@ def main(args):
     else:
         z = utils.load_pkl(zfile)
     zdim = z.shape[1]
+    # Preserve the original request for multi_z, which can have a different dimension.
+    num_pcs = min(args.pc, zdim)
+    if args.pc > zdim:
+        log(f'--pc {args.pc} exceeds zdim={zdim}. Using {num_pcs} PCs for composition.')
 
     vol_args = dict(Apix=args.Apix, downsample=args.downsample, flip=args.flip, cuda=args.device)
     vg = VolumeGenerator(weights, config, vol_args, skip_vol=args.skip_vol)
@@ -442,7 +447,7 @@ def main(args):
         analyze_z1(z, outdir, vg)
     else:
         if args.kpc is None:
-            analyze_zN(z, outdir, vg, pose_tilt, skip_umap=args.skip_umap, num_pcs=args.pc, num_ksamples=args.ksample, joint=args.joint, multi_z=multi_z)
+            analyze_zN(z, outdir, vg, pose_tilt, skip_umap=args.skip_umap, num_pcs=num_pcs, num_ksamples=args.ksample, joint=args.joint, multi_z=multi_z)
         # perform pca on selected cluster
         if args.kpc is not None:
             umap_file = f'{outdir}/umap.pkl'
@@ -494,7 +499,7 @@ def main(args):
             pc, pca = analysis.run_pca(z_k)
             outdir = f'{workdir}/analyze.filter.{E}'
             save_pca(outdir, pc, pca)
-            for i in range(args.pc):
+            for i in range(num_pcs):
                 start, end = np.percentile(pc[:,i],(1,99))
                 log(f'traversing pc {i} from {start} to {end}')
                 z_pc = analysis.get_pc_traj(pca, z_k.shape[1], 10, i+1, start, end)
@@ -607,7 +612,7 @@ def main(args):
         'num_particles': int(z.shape[0]),
         'has_multi_z': multi_z is not None,
         'multi_zdim': int(multi_z.shape[1]) if multi_z is not None else None,
-        'num_pcs': args.pc,
+        'num_pcs': num_pcs,
         'num_ksamples': args.ksample,
         'kpc': args.kpc,
         'joint': bool(args.joint),
